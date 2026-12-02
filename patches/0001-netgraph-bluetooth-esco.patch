@@ -2250,6 +2250,78 @@ index 9161cf0..89db700 100644
 +typedef u_int16_t	ng_ubt_node_isoc_alt_ep;
 +
  #endif /* ndef _NG_UBT_H_ */
+diff --git a/sys/netgraph/bluetooth/socket/ng_btsocket_hci_raw.c b/sys/netgraph/bluetooth/socket/ng_btsocket_hci_raw.c
+index b123322..d6ada46 100644
+--- a/sys/netgraph/bluetooth/socket/ng_btsocket_hci_raw.c
++++ b/sys/netgraph/bluetooth/socket/ng_btsocket_hci_raw.c
+@@ -320,6 +320,7 @@ ng_btsocket_hci_raw_node_rcvdata(hook_p hook, item_p item)
+ 		struct sockaddr_hci	*sa = mtod(nam, struct sockaddr_hci *);
+ 
+ 		nam->m_len = sizeof(struct sockaddr_hci);
++		bzero(sa, sizeof(*sa));
+ 
+ 		sa->hci_len = sizeof(*sa);
+ 		sa->hci_family = AF_BLUETOOTH;
+diff --git a/sys/netgraph/bluetooth/socket/ng_btsocket_l2cap.c b/sys/netgraph/bluetooth/socket/ng_btsocket_l2cap.c
+index 1f0c5f1..65be9a6 100644
+--- a/sys/netgraph/bluetooth/socket/ng_btsocket_l2cap.c
++++ b/sys/netgraph/bluetooth/socket/ng_btsocket_l2cap.c
+@@ -2165,6 +2165,7 @@ ng_btsocket_l2cap_connect(struct socket *so, struct sockaddr *nam,
+ 	if (sa->l2cap_family != AF_BLUETOOTH)
+ 		return (EAFNOSUPPORT);
+ 	if (sa->l2cap_len == sizeof(*sal)){
++		bzero(&ba, sizeof(ba));
+ 		bcopy(sal, &ba, sizeof(*sal));
+ 		sa = &ba;
+ 		sa->l2cap_len = sizeof(*sa);
+@@ -2524,6 +2525,7 @@ ng_btsocket_l2cap_peeraddr(struct socket *so, struct sockaddr *sa)
+ 	if (ng_btsocket_l2cap_node == NULL) 
+ 		return (EINVAL);
+ 
++	bzero(l2cap, sizeof(*l2cap));
+ 	*l2cap = (struct sockaddr_l2cap ){
+ 		.l2cap_len = sizeof(struct sockaddr_l2cap),
+ 		.l2cap_family = AF_BLUETOOTH,
+@@ -2688,6 +2690,7 @@ ng_btsocket_l2cap_sockaddr(struct socket *so, struct sockaddr *sa)
+ 	if (ng_btsocket_l2cap_node == NULL) 
+ 		return (EINVAL);
+ 
++	bzero(l2cap, sizeof(*l2cap));
+ 	*l2cap = (struct sockaddr_l2cap ){
+ 		.l2cap_len = sizeof(struct sockaddr_l2cap),
+ 		.l2cap_family = AF_BLUETOOTH,
+diff --git a/sys/netgraph/bluetooth/socket/ng_btsocket_l2cap_raw.c b/sys/netgraph/bluetooth/socket/ng_btsocket_l2cap_raw.c
+index c95b0c4..1d064d9 100644
+--- a/sys/netgraph/bluetooth/socket/ng_btsocket_l2cap_raw.c
++++ b/sys/netgraph/bluetooth/socket/ng_btsocket_l2cap_raw.c
+@@ -1214,6 +1214,7 @@ ng_btsocket_l2cap_raw_peeraddr(struct socket *so, struct sockaddr *sa)
+ 	if (ng_btsocket_l2cap_raw_node == NULL) 
+ 		return (EINVAL);
+ 
++	bzero(l2cap, sizeof(*l2cap));
+ 	*l2cap = (struct sockaddr_l2cap ){
+ 		.l2cap_len = sizeof(struct sockaddr_l2cap),
+ 		.l2cap_family = AF_BLUETOOTH,
+@@ -1256,6 +1257,7 @@ ng_btsocket_l2cap_raw_sockaddr(struct socket *so, struct sockaddr *sa)
+ 	if (ng_btsocket_l2cap_raw_node == NULL) 
+ 		return (EINVAL);
+ 
++	bzero(l2cap, sizeof(*l2cap));
+ 	*l2cap = (struct sockaddr_l2cap ){
+ 		.l2cap_len = sizeof(struct sockaddr_l2cap),
+ 		.l2cap_family = AF_BLUETOOTH,
+diff --git a/sys/netgraph/bluetooth/socket/ng_btsocket_rfcomm.c b/sys/netgraph/bluetooth/socket/ng_btsocket_rfcomm.c
+index 73a0897..3f7514f 100644
+--- a/sys/netgraph/bluetooth/socket/ng_btsocket_rfcomm.c
++++ b/sys/netgraph/bluetooth/socket/ng_btsocket_rfcomm.c
+@@ -1325,6 +1325,7 @@ ng_btsocket_rfcomm_session_create(ng_btsocket_rfcomm_session_p *sp,
+ 		goto bad;
+ 
+ 	/* Bind socket to "src" address */
++	bzero(&l2sa, sizeof(l2sa));
+ 	l2sa.l2cap_len = sizeof(l2sa);
+ 	l2sa.l2cap_family = AF_BLUETOOTH;
+ 	l2sa.l2cap_psm = (dst == NULL)? htole16(NG_L2CAP_PSM_RFCOMM) : 0;
 diff --git a/sys/netgraph/bluetooth/socket/ng_btsocket_sco.c b/sys/netgraph/bluetooth/socket/ng_btsocket_sco.c
 index 400ec05..d2f76de 100644
 --- a/sys/netgraph/bluetooth/socket/ng_btsocket_sco.c
