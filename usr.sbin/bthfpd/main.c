@@ -84,11 +84,19 @@ set_ubt_isoc_alt(const char *ubt_node, int alt)
 	snprintf(sysctl_name, sizeof(sysctl_name), "dev.ubt.%d.isoc_alt", unit);
 	if (sysctlbyname(sysctl_name, &cur, &len, NULL, 0) != 0)
 		return;
-	if (cur == alt)
+	if (alt == 0 && cur == 0)
 		return;
+	/* Bounce through alt 0 to re-arm xHCI isoc pipes cleanly. */
+	if (alt != 0 && cur != 0) {
+		int zero = 0;
+
+		if (sysctlbyname(sysctl_name, NULL, NULL, &zero,
+		    sizeof(zero)) == 0)
+			usleep(50000);
+	}
 	if (sysctlbyname(sysctl_name, NULL, NULL, &alt, sizeof(alt)) == 0) {
 		bthfpd_log(0, "switched %s to %d\n", sysctl_name, alt);
-		usleep(20000);
+		usleep(50000);
 	}
 }
 
@@ -457,6 +465,7 @@ sco_thread_fn(void *arg)
 		st->bcs_confirmed = 0;
 		pthread_mutex_unlock(&st->lock);
 		close(fd);
+		set_ubt_isoc_alt(st->cfg.ubt_node, 0);
 		bthfpd_log(0, "eSCO audio link closed\n");
 	}
 	return (NULL);
