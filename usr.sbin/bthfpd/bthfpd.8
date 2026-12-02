@@ -56,6 +56,13 @@ Enable verbose AT and eSCO diagnostics.
 .It Fl N
 Disable the microphone receive high-pass filter and noise expander DSP.
 .El
+.Sh SIGNALS
+Sending
+.Dv SIGUSR1
+switches an active HFP connection live to 16 kHz mSBC wideband without
+disconnecting RFCOMM;
+.Dv SIGUSR2
+switches live to 8 kHz CVSD narrowband headset mode.
 .Sh SEE ALSO
 .Xr cuse 3 ,
 .Xr ng_btsocket 4 ,

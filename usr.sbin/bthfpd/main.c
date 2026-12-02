@@ -32,6 +32,7 @@
 #include "bthfpd.h"
 
 static struct bthfpd_state g_state;
+static volatile sig_atomic_t g_codec_switch_req = 0;
 
 void
 bthfpd_log(int verbose_only, const char *fmt, ...)
@@ -51,6 +52,14 @@ on_signal(int sig __unused)
 {
 
 	g_state.running = 0;
+}
+
+static void
+on_codec_signal(int sig)
+{
+
+	g_codec_switch_req = (sig == SIGUSR1) ?
+	    HFP_CODEC_MSBC : HFP_CODEC_CVSD;
 }
 
 static int
@@ -293,8 +302,14 @@ pump_sco_loop(struct bthfpd_state *st, int sco_fd, int codec,
 		pthread_mutex_lock(&st->lock);
 		want = st->sco_want && st->slc_ready;
 		pthread_mutex_unlock(&st->lock);
-		if (!want) {
-			bthfpd_log(1, "pump_sco_loop exit: want=0\n");
+		if (!want || g_codec_switch_req != 0) {
+			if (g_codec_switch_req != 0)
+				bthfpd_log(0,
+				    "runtime codec switch requested -> %s\n",
+				    (g_codec_switch_req == HFP_CODEC_MSBC) ?
+				    "mSBC 16kHz" : "CVSD 8kHz");
+			else
+				bthfpd_log(1, "pump_sco_loop exit: want=0\n");
 			break;
 		}
 
@@ -384,6 +399,15 @@ sco_thread_fn(void *arg)
 		while (st->running && (!st->sco_want || !st->slc_ready)) {
 			struct timespec ts;
 
+			if (g_codec_switch_req != 0) {
+				int req = (int)g_codec_switch_req;
+
+				g_codec_switch_req = 0;
+				st->cfg.codec_pref = (req == HFP_CODEC_MSBC) ?
+				    BTHFPD_CODEC_MSBC : BTHFPD_CODEC_CVSD;
+				st->active_codec = req;
+				st->bcs_confirmed = 0;
+			}
 			clock_gettime(CLOCK_REALTIME, &ts);
 			ts.tv_sec += 1;
 			pthread_cond_timedwait(&st->sco_cv, &st->lock, &ts);
@@ -391,6 +415,15 @@ sco_thread_fn(void *arg)
 		if (!st->running) {
 			pthread_mutex_unlock(&st->lock);
 			break;
+		}
+
+		if (g_codec_switch_req != 0) {
+			int req = (int)g_codec_switch_req;
+
+			g_codec_switch_req = 0;
+			st->cfg.codec_pref = (req == HFP_CODEC_MSBC) ?
+			    BTHFPD_CODEC_MSBC : BTHFPD_CODEC_CVSD;
+			st->bcs_confirmed = 0;
 		}
 
 		if (st->active_profile == BTHFPD_PROFILE_HFP &&
@@ -466,6 +499,20 @@ sco_thread_fn(void *arg)
 		pthread_mutex_unlock(&st->lock);
 		close(fd);
 		set_ubt_isoc_alt(st->cfg.ubt_node, 0);
+		pthread_mutex_lock(&st->audio_mtx);
+		st->rx_ring.head = st->rx_ring.tail = st->rx_ring.count = 0;
+		st->tx_ring.head = st->tx_ring.tail = st->tx_ring.count = 0;
+		pthread_mutex_unlock(&st->audio_mtx);
+		if (g_codec_switch_req != 0) {
+			int req = (int)g_codec_switch_req;
+
+			g_codec_switch_req = 0;
+			pthread_mutex_lock(&st->lock);
+			st->cfg.codec_pref = (req == HFP_CODEC_MSBC) ?
+			    BTHFPD_CODEC_MSBC : BTHFPD_CODEC_CVSD;
+			st->bcs_confirmed = 0;
+			pthread_mutex_unlock(&st->lock);
+		}
 		bthfpd_log(0, "eSCO audio link closed\n");
 	}
 	return (NULL);
@@ -958,6 +1005,8 @@ main(int argc, char **argv)
 
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
+	signal(SIGUSR1, on_codec_signal);
+	signal(SIGUSR2, on_codec_signal);
 	signal(SIGPIPE, SIG_IGN);
 
 	if (bthfpd_audio_init(&g_state) < 0)
