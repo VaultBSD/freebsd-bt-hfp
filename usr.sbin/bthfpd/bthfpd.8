@@ -13,7 +13,7 @@
 .Op Fl p Cm auto | hfp | hsp
 .Op Fl c Cm auto | msbc | cvsd
 .Op Fl n Ar dsp_name
-.Op Fl kfv
+.Op Fl kfvN
 .Sh DESCRIPTION
 The
 .Nm
@@ -53,7 +53,16 @@ Keep the eSCO voice link open continuously instead of opening on demand.
 Stay in the foreground.
 .It Fl v
 Enable verbose AT and eSCO diagnostics.
+.It Fl N
+Disable the microphone receive high-pass filter and noise expander DSP.
 .El
+.Sh SIGNALS
+Sending
+.Dv SIGUSR1
+switches an active HFP connection live to 16 kHz mSBC wideband without
+disconnecting RFCOMM;
+.Dv SIGUSR2
+switches live to 8 kHz CVSD narrowband headset mode.
 .Sh SEE ALSO
 .Xr cuse 3 ,
 .Xr ng_btsocket 4 ,

@@ -32,6 +32,7 @@
 #include "bthfpd.h"
 
 static struct bthfpd_state g_state;
+static volatile sig_atomic_t g_codec_switch_req = 0;
 
 void
 bthfpd_log(int verbose_only, const char *fmt, ...)
@@ -51,6 +52,14 @@ on_signal(int sig __unused)
 {
 
 	g_state.running = 0;
+}
+
+static void
+on_codec_signal(int sig)
+{
+
+	g_codec_switch_req = (sig == SIGUSR1) ?
+	    HFP_CODEC_MSBC : HFP_CODEC_CVSD;
 }
 
 static int
@@ -84,11 +93,19 @@ set_ubt_isoc_alt(const char *ubt_node, int alt)
 	snprintf(sysctl_name, sizeof(sysctl_name), "dev.ubt.%d.isoc_alt", unit);
 	if (sysctlbyname(sysctl_name, &cur, &len, NULL, 0) != 0)
 		return;
-	if (cur == alt)
+	if (alt == 0 && cur == 0)
 		return;
+	/* Bounce through alt 0 to re-arm xHCI isoc pipes cleanly. */
+	if (alt != 0 && cur != 0) {
+		int zero = 0;
+
+		if (sysctlbyname(sysctl_name, NULL, NULL, &zero,
+		    sizeof(zero)) == 0)
+			usleep(50000);
+	}
 	if (sysctlbyname(sysctl_name, NULL, NULL, &alt, sizeof(alt)) == 0) {
 		bthfpd_log(0, "switched %s to %d\n", sysctl_name, alt);
-		usleep(20000);
+		usleep(50000);
 	}
 }
 
@@ -182,20 +199,84 @@ timespec_diff_us(const struct timespec *a, const struct timespec *b)
 	    (a->tv_nsec - b->tv_nsec) / 1000L);
 }
 
+static int
+pump_sco_tx_frame(struct bthfpd_state *st, int sco_fd, int codec,
+    size_t tx_samples, size_t tx_bytes, bool *tx_primed, int16_t *last_sample)
+{
+	uint8_t txbuf[96];
+	int16_t pcm_tx[MSBC_SAMPLES_PER_FRAME];
+	size_t got, i;
+
+	memset(pcm_tx, 0, sizeof(pcm_tx));
+	pthread_mutex_lock(&st->audio_mtx);
+	if (!*tx_primed) {
+		if (st->tx_ring.count >= tx_samples * 2) {
+			*tx_primed = true;
+			got = bthfpd_ring_pop(&st->tx_ring, pcm_tx,
+			    tx_samples);
+		} else {
+			got = 0;
+		}
+	} else {
+		got = bthfpd_ring_pop(&st->tx_ring, pcm_tx, tx_samples);
+		if (got > 0 && got < tx_samples) {
+			int16_t tail = pcm_tx[got - 1];
+			size_t rem = tx_samples - got;
+
+			for (i = 0; i < rem; i++) {
+				pcm_tx[got + i] = (int16_t)((long)tail *
+				    (long)(rem - i) / (long)(rem + 1));
+			}
+			*tx_primed = false;
+			*last_sample = 0;
+		} else if (got == 0) {
+			if (*last_sample != 0) {
+				for (i = 0; i < tx_samples; i++) {
+					pcm_tx[i] = (int16_t)((long)*last_sample *
+					    (long)(tx_samples - i) /
+					    (long)(tx_samples + 1));
+				}
+			}
+			*tx_primed = false;
+			*last_sample = 0;
+		}
+	}
+	pthread_mutex_unlock(&st->audio_mtx);
+
+	if (got == tx_samples && tx_samples > 0)
+		*last_sample = pcm_tx[tx_samples - 1];
+
+	if (codec == HFP_CODEC_MSBC) {
+		msbc_encode_esco(&st->msbc_enc, pcm_tx, txbuf);
+	} else {
+		for (i = 0; i < tx_samples; i++)
+			le16enc(txbuf + i * 2, (uint16_t)pcm_tx[i]);
+	}
+
+	if (send(sco_fd, txbuf, tx_bytes, 0) < 0) {
+		if (errno != ENOBUFS && errno != EAGAIN)
+			return (-1);
+	}
+	return (0);
+}
+
 static void
 pump_sco_loop(struct bthfpd_state *st, int sco_fd, int codec,
     const struct ng_btsocket_sco_esco_info *info)
 {
 	struct pollfd pfd;
 	struct timespec next_tx, now;
-	uint8_t rxbuf[256], txbuf[96];
+	uint8_t rxbuf[256];
 	int16_t pcm_rx[MSBC_SAMPLES_PER_FRAME * 4];
-	int16_t pcm_tx[MSBC_SAMPLES_PER_FRAME];
 	size_t tx_bytes, tx_samples;
 	long interval_ns;
+	bool tx_primed = false;
+	int16_t last_sample = 0;
 
 	msbc_enc_init(&st->msbc_enc);
 	msbc_dec_init(&st->msbc_dec);
+	bthfpd_dsp_init(&st->rx_dsp,
+	    (codec == HFP_CODEC_MSBC) ? 16000 : 8000);
 
 	if (codec == HFP_CODEC_MSBC) {
 		tx_bytes = MSBC_ESCO_PACKET_BYTES;
@@ -203,8 +284,10 @@ pump_sco_loop(struct bthfpd_state *st, int sco_fd, int codec,
 		interval_ns = 7500000L;	/* 7.5 ms */
 	} else {
 		tx_bytes = info->tx_pkt_len;
-		if (tx_bytes < 16 || tx_bytes > sizeof(txbuf))
+		if (tx_bytes < 16 || tx_bytes > sizeof(rxbuf))
 			tx_bytes = 48;
+		if (tx_bytes > 96)
+			tx_bytes = 96;
 		tx_bytes &= ~1U;
 		tx_samples = tx_bytes / sizeof(int16_t);
 		interval_ns = (long)(tx_samples * 1000000000L / 8000L);
@@ -219,26 +302,49 @@ pump_sco_loop(struct bthfpd_state *st, int sco_fd, int codec,
 		pthread_mutex_lock(&st->lock);
 		want = st->sco_want && st->slc_ready;
 		pthread_mutex_unlock(&st->lock);
-		if (!want)
+		if (!want || g_codec_switch_req != 0) {
+			if (g_codec_switch_req != 0)
+				bthfpd_log(0,
+				    "runtime codec switch requested -> %s\n",
+				    (g_codec_switch_req == HFP_CODEC_MSBC) ?
+				    "mSBC 16kHz" : "CVSD 8kHz");
+			else
+				bthfpd_log(1, "pump_sco_loop exit: want=0\n");
 			break;
+		}
 
 		pfd.fd = sco_fd;
 		pfd.events = POLLIN;
 		pfd.revents = 0;
 
-		r = poll(&pfd, 1, 2);
-		if (r < 0 && errno != EINTR)
+		r = poll(&pfd, 1, 1);
+		if (r < 0 && errno != EINTR) {
+			bthfpd_log(1, "pump_sco_loop exit: poll err=%d\n",
+			    errno);
 			break;
-		if (r > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)
+		}
+		if (r > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+			bthfpd_log(1, "pump_sco_loop exit: poll revents=%#x\n",
+			    pfd.revents);
 			break;
+		}
 		if (r > 0 && (pfd.revents & POLLIN) != 0) {
 			ssize_t n = recv(sco_fd, rxbuf, sizeof(rxbuf), 0);
-			if (n <= 0)
+
+			if (n <= 0) {
+				bthfpd_log(1,
+				    "pump_sco_loop exit: recv=%zd errno=%d\n",
+				    n, errno);
 				break;
+			}
 			if (codec == HFP_CODEC_MSBC) {
 				int ns = msbc_decode_esco_stream(&st->msbc_dec,
 				    rxbuf, (size_t)n, pcm_rx, nitems(pcm_rx));
 				if (ns > 0) {
+					if (!st->cfg.no_dsp)
+						bthfpd_dsp_process_rx(
+						    &st->rx_dsp, pcm_rx,
+						    (size_t)ns);
 					pthread_mutex_lock(&st->audio_mtx);
 					bthfpd_ring_push(&st->rx_ring, pcm_rx,
 					    (size_t)ns);
@@ -248,36 +354,29 @@ pump_sco_loop(struct bthfpd_state *st, int sco_fd, int codec,
 			} else {
 				size_t ns = (size_t)n / sizeof(int16_t);
 				size_t k;
+
 				for (k = 0; k < ns && k < nitems(pcm_rx); k++)
 					pcm_rx[k] = (int16_t)le16dec(rxbuf + k * 2);
-				pthread_mutex_lock(&st->audio_mtx);
-				bthfpd_ring_push(&st->rx_ring, pcm_rx, k);
-				pthread_mutex_unlock(&st->audio_mtx);
-				cuse_poll_wakeup();
+				if (k > 0) {
+					if (!st->cfg.no_dsp)
+						bthfpd_dsp_process_rx(
+						    &st->rx_dsp, pcm_rx, k);
+					pthread_mutex_lock(&st->audio_mtx);
+					bthfpd_ring_push(&st->rx_ring, pcm_rx,
+					    k);
+					pthread_mutex_unlock(&st->audio_mtx);
+					cuse_poll_wakeup();
+				}
 			}
 		}
 
 		clock_gettime(CLOCK_MONOTONIC, &now);
 		if (timespec_diff_us(&now, &next_tx) >= 0) {
-			size_t got, i;
-
-			memset(pcm_tx, 0, sizeof(pcm_tx));
-			pthread_mutex_lock(&st->audio_mtx);
-			got = bthfpd_ring_pop(&st->tx_ring, pcm_tx, tx_samples);
-			pthread_mutex_unlock(&st->audio_mtx);
-			(void)got;
-
-			if (codec == HFP_CODEC_MSBC) {
-				msbc_encode_esco(&st->msbc_enc, pcm_tx, txbuf);
-			} else {
-				for (i = 0; i < tx_samples; i++)
-					le16enc(txbuf + i * 2,
-					    (uint16_t)pcm_tx[i]);
-			}
-
-			if (send(sco_fd, txbuf, tx_bytes, 0) < 0) {
-				if (errno != ENOBUFS && errno != EAGAIN)
-					break;
+			if (pump_sco_tx_frame(st, sco_fd, codec, tx_samples,
+			    tx_bytes, &tx_primed, &last_sample) < 0) {
+				bthfpd_log(1, "pump_sco_loop exit: tx errno=%d\n",
+				    errno);
+				break;
 			}
 			timespec_add_ns(&next_tx, interval_ns);
 			if (timespec_diff_us(&now, &next_tx) > 50000L)
@@ -300,6 +399,15 @@ sco_thread_fn(void *arg)
 		while (st->running && (!st->sco_want || !st->slc_ready)) {
 			struct timespec ts;
 
+			if (g_codec_switch_req != 0) {
+				int req = (int)g_codec_switch_req;
+
+				g_codec_switch_req = 0;
+				st->cfg.codec_pref = (req == HFP_CODEC_MSBC) ?
+				    BTHFPD_CODEC_MSBC : BTHFPD_CODEC_CVSD;
+				st->active_codec = req;
+				st->bcs_confirmed = 0;
+			}
 			clock_gettime(CLOCK_REALTIME, &ts);
 			ts.tv_sec += 1;
 			pthread_cond_timedwait(&st->sco_cv, &st->lock, &ts);
@@ -307,6 +415,15 @@ sco_thread_fn(void *arg)
 		if (!st->running) {
 			pthread_mutex_unlock(&st->lock);
 			break;
+		}
+
+		if (g_codec_switch_req != 0) {
+			int req = (int)g_codec_switch_req;
+
+			g_codec_switch_req = 0;
+			st->cfg.codec_pref = (req == HFP_CODEC_MSBC) ?
+			    BTHFPD_CODEC_MSBC : BTHFPD_CODEC_CVSD;
+			st->bcs_confirmed = 0;
 		}
 
 		if (st->active_profile == BTHFPD_PROFILE_HFP &&
@@ -381,6 +498,21 @@ sco_thread_fn(void *arg)
 		st->bcs_confirmed = 0;
 		pthread_mutex_unlock(&st->lock);
 		close(fd);
+		set_ubt_isoc_alt(st->cfg.ubt_node, 0);
+		pthread_mutex_lock(&st->audio_mtx);
+		st->rx_ring.head = st->rx_ring.tail = st->rx_ring.count = 0;
+		st->tx_ring.head = st->tx_ring.tail = st->tx_ring.count = 0;
+		pthread_mutex_unlock(&st->audio_mtx);
+		if (g_codec_switch_req != 0) {
+			int req = (int)g_codec_switch_req;
+
+			g_codec_switch_req = 0;
+			pthread_mutex_lock(&st->lock);
+			st->cfg.codec_pref = (req == HFP_CODEC_MSBC) ?
+			    BTHFPD_CODEC_MSBC : BTHFPD_CODEC_CVSD;
+			st->bcs_confirmed = 0;
+			pthread_mutex_unlock(&st->lock);
+		}
 		bthfpd_log(0, "eSCO audio link closed\n");
 	}
 	return (NULL);
@@ -779,7 +911,7 @@ usage(void)
 	fprintf(stderr,
 	    "usage: bthfpd -d bdaddr [-u hci_node] [-b ubt_node] "
 	    "[-p auto|hfp|hsp]\n"
-	    "              [-c auto|msbc|cvsd] [-n dsp_name] [-k] [-f] [-v]\n");
+	    "              [-c auto|msbc|cvsd] [-n dsp_name] [-k] [-f] [-v] [-N]\n");
 	exit(1);
 }
 
@@ -800,7 +932,7 @@ main(int argc, char **argv)
 	g_state.cfg.profile_mode = BTHFPD_PROFILE_AUTO;
 	g_state.cfg.codec_pref = BTHFPD_CODEC_AUTO;
 
-	while ((ch = getopt(argc, argv, "d:u:b:p:c:n:kfv")) != -1) {
+	while ((ch = getopt(argc, argv, "d:u:b:p:c:n:kfvN")) != -1) {
 		switch (ch) {
 		case 'd':
 			if (!bt_aton(optarg, &g_state.cfg.remote_bdaddr))
@@ -849,6 +981,9 @@ main(int argc, char **argv)
 		case 'v':
 			g_state.cfg.verbose = true;
 			break;
+		case 'N':
+			g_state.cfg.no_dsp = true;
+			break;
 		default:
 			usage();
 		}
@@ -870,6 +1005,8 @@ main(int argc, char **argv)
 
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
+	signal(SIGUSR1, on_codec_signal);
+	signal(SIGUSR2, on_codec_signal);
 	signal(SIGPIPE, SIG_IGN);
 
 	if (bthfpd_audio_init(&g_state) < 0)
