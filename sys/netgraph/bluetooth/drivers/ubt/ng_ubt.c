@@ -35,7 +35,7 @@
 /*
  * NOTE: ng_ubt2 driver has a split personality. On one side it is
  * a USB device driver and on the other it is a Netgraph node. This
- * driver will *NOT* create traditional /dev/ enties, only Netgraph 
+ * driver will *NOT* create traditional /dev/ enties, only Netgraph
  * node.
  *
  * NOTE ON LOCKS USED: ng_ubt2 drives uses 2 locks (mutexes)
@@ -43,7 +43,7 @@
  * 1) sc_if_mtx - lock for device's interface #0 and #1. This lock is used
  *    by USB for any USB request going over device's interface #0 and #1,
  *    i.e. interrupt, control, bulk and isoc. transfers.
- * 
+ *
  * 2) sc_ng_mtx - this lock is used to protect shared (between USB, Netgraph
  *    and Taskqueue) data, such as outgoing mbuf queues, task flags and hook
  *    pointer. This lock *SHOULD NOT* be grabbed for a long time. In fact,
@@ -139,6 +139,7 @@ static device_detach_t	ubt_detach;
 
 static void		ubt_task_schedule(ubt_softc_p, int);
 static task_fn_t	ubt_task;
+static int		ubt_sysctl_isoc_alt(SYSCTL_HANDLER_ARGS);
 
 #define	ubt_xfer_start(sc, i)	usbd_transfer_start((sc)->sc_xfer[(i)])
 
@@ -256,6 +257,7 @@ static struct ng_type	typestruct =
  ****************************************************************************/
 
 /* USB methods */
+static usb_callback_t	ubt_probe_clear_stall_callback;
 static usb_callback_t	ubt_probe_intr_callback;
 static usb_callback_t	ubt_ctrl_write_callback;
 static usb_callback_t	ubt_intr_read_callback;
@@ -269,7 +271,7 @@ static int		ubt_isoc_read_one_frame(struct usb_xfer *, int);
 
 /*
  * USB config
- * 
+ *
  * The following desribes usb transfers that could be submitted on USB device.
  *
  * Interface 0 on the USB device must present the following endpoints
@@ -282,11 +284,11 @@ static int		ubt_isoc_read_one_frame(struct usb_xfer *, int);
  *	2) Isochronous OUT endpoint to send SCO data
  */
 
-static const struct usb_config		ubt_config[UBT_N_TRANSFER] =
+static const struct usb_config		ubt_config[UBT_IF_1_ISOC_DT_RD1] =
 {
 	/*
 	 * Interface #0
- 	 */
+	 */
 
 	/* Outgoing bulk transfer - ACL packets */
 	[UBT_IF_0_BULK_DT_WR] = {
@@ -328,50 +330,54 @@ static const struct usb_config		ubt_config[UBT_N_TRANSFER] =
 		.callback =	&ubt_ctrl_write_callback,
 		.timeout =	5000,	/* 5 seconds */
 	},
+};
 
+static const struct usb_config
+ubt_isoc_config[UBT_N_TRANSFER - UBT_IF_1_ISOC_DT_RD1] =
+{
 	/*
-	 * Interface #1
- 	 */
+	 * Interface #1 (index 0 relative to &sc->sc_isoc_iface_index)
+	 */
 
 	/* Incoming isochronous transfer #1 - SCO packets */
-	[UBT_IF_1_ISOC_DT_RD1] = {
+	[0] = {
 		.type =		UE_ISOCHRONOUS,
 		.endpoint =	UE_ADDR_ANY,
 		.direction =	UE_DIR_IN,
-		.if_index = 	1,
+		.if_index = 	0,
 		.bufsize =	0,	/* use "wMaxPacketSize * frames" */
 		.frames =	UBT_ISOC_NFRAMES,
 		.flags =	{ .short_xfer_ok = 1, },
 		.callback =	&ubt_isoc_read_callback,
 	},
 	/* Incoming isochronous transfer #2 - SCO packets */
-	[UBT_IF_1_ISOC_DT_RD2] = {
+	[1] = {
 		.type =		UE_ISOCHRONOUS,
 		.endpoint =	UE_ADDR_ANY,
 		.direction =	UE_DIR_IN,
-		.if_index = 	1,
+		.if_index = 	0,
 		.bufsize =	0,	/* use "wMaxPacketSize * frames" */
 		.frames =	UBT_ISOC_NFRAMES,
 		.flags =	{ .short_xfer_ok = 1, },
 		.callback =	&ubt_isoc_read_callback,
 	},
 	/* Outgoing isochronous transfer #1 - SCO packets */
-	[UBT_IF_1_ISOC_DT_WR1] = {
+	[2] = {
 		.type =		UE_ISOCHRONOUS,
 		.endpoint =	UE_ADDR_ANY,
 		.direction =	UE_DIR_OUT,
-		.if_index = 	1,
+		.if_index = 	0,
 		.bufsize =	0,	/* use "wMaxPacketSize * frames" */
 		.frames =	UBT_ISOC_NFRAMES,
 		.flags =	{ .short_xfer_ok = 1, },
 		.callback =	&ubt_isoc_write_callback,
 	},
 	/* Outgoing isochronous transfer #2 - SCO packets */
-	[UBT_IF_1_ISOC_DT_WR2] = {
+	[3] = {
 		.type =		UE_ISOCHRONOUS,
 		.endpoint =	UE_ADDR_ANY,
 		.direction =	UE_DIR_OUT,
-		.if_index = 	1,
+		.if_index = 	0,
 		.bufsize =	0,	/* use "wMaxPacketSize * frames" */
 		.frames =	UBT_ISOC_NFRAMES,
 		.flags =	{ .short_xfer_ok = 1, },
@@ -389,7 +395,7 @@ static const struct usb_config		ubt_config[UBT_N_TRANSFER] =
  * where VENDOR_ID and PRODUCT_ID are hex numbers.
  */
 
-static const STRUCT_USB_HOST_ID ubt_ignore_devs[] = 
+static const STRUCT_USB_HOST_ID ubt_ignore_devs[] =
 {
 	/* AVM USB Bluetooth-Adapter BlueFritz! v1.0 */
 	{ USB_VPI(USB_VENDOR_AVM, 0x2200, 0) },
@@ -540,6 +546,13 @@ usb_error_t
 ubt_do_hci_request(struct usb_device *udev, struct ubt_hci_cmd *cmd,
     void *evt, usb_timeout_t timeout)
 {
+	static const struct usb_config ubt_probe_cs_config = {
+		.type = UE_INTERRUPT,
+		.endpoint = UE_ADDR_ANY,
+		.direction = UE_DIR_IN,
+		.bufsize = UBT_INTR_BUFFER_SIZE,
+		.callback = &ubt_probe_clear_stall_callback,
+	};
 	static const struct usb_config ubt_probe_config = {
 		.type = UE_INTERRUPT,
 		.endpoint = UE_ADDR_ANY,
@@ -554,6 +567,22 @@ ubt_do_hci_request(struct usb_device *udev, struct ubt_hci_cmd *cmd,
 	usb_error_t error = USB_ERR_NORMAL_COMPLETION;
 	uint8_t iface_index = 0;
 
+	if (evt != NULL) {
+		mtx_init(&mtx, "ubt pb", NULL, MTX_DEF | MTX_NEW);
+		if (usbd_transfer_setup(udev, &iface_index, xfer,
+		    &ubt_probe_cs_config, 1, evt, &mtx) ==
+		    USB_ERR_NORMAL_COMPLETION) {
+			mtx_lock(&mtx);
+			usbd_xfer_set_stall(*xfer);
+			usbd_transfer_start(*xfer);
+			(void)msleep_sbt(evt, &mtx, 0, "ubt cs",
+			    SBT_1MS * timeout, 0, C_HARDCLOCK);
+			usbd_transfer_stop(*xfer);
+			mtx_unlock(&mtx);
+			usbd_transfer_unsetup(xfer, 1);
+		}
+	}
+
 	/* Initialize a USB control request and then do it */
 	bzero(&req, sizeof(req));
 	req.bmRequestType = UBT_HCI_REQUEST;
@@ -564,6 +593,8 @@ ubt_do_hci_request(struct usb_device *udev, struct ubt_hci_cmd *cmd,
 	if (error != USB_ERR_NORMAL_COMPLETION) {
 		printf("ng_ubt: usbd_do_request error=%s\n",
 			usbd_errstr(error));
+		if (evt != NULL)
+			mtx_destroy(&mtx);
 		return (error);
 	}
 
@@ -577,8 +608,6 @@ ubt_do_hci_request(struct usb_device *udev, struct ubt_hci_cmd *cmd,
 		  cmd->opcode;
 
 	/* Initialize INTR endpoint xfer and wait for response */
-	mtx_init(&mtx, "ubt pb", NULL, MTX_DEF | MTX_NEW);
-
 	error = usbd_transfer_setup(udev, &iface_index, xfer,
 	    &ubt_probe_config, 1, evt, &mtx);
 	if (error == USB_ERR_NORMAL_COMPLETION) {
@@ -670,6 +699,8 @@ ubt_attach(device_t dev)
 	iface[1] = usbd_get_iface(uaa->device, iface_index[1]);
 
 	sc->sc_dev = dev;
+	sc->sc_udev = uaa->device;
+	sc->sc_isoc_iface_index = iface_index[1];
 	sc->sc_debug = NG_UBT_WARN_LEVEL;
 
 	/*
@@ -682,7 +713,7 @@ ubt_attach(device_t dev)
 		return (ENXIO);
 	}
 
-	/* 
+	/*
 	 * Create Netgraph node
 	 */
 
@@ -728,7 +759,7 @@ ubt_attach(device_t dev)
 	 *
 	 * 2) Interface 1 then has 2 endpoints
 	 *	1) Isochronous IN endpoint to receive SCO data
- 	 *	2) Isochronous OUT endpoint to send SCO data
+	 *	2) Isochronous OUT endpoint to send SCO data
 	 *
 	 * Interface 1 (with isochronous endpoints) has several alternate
 	 * configurations with different packet size.
@@ -745,18 +776,20 @@ ubt_attach(device_t dev)
 	j = 0;
 	ed = NULL;
 
-	/* 
+	/*
 	 * Search through all the descriptors looking for the largest
 	 * packet size:
 	 */
 	while ((ed = (struct usb_endpoint_descriptor *)usb_desc_foreach(
-	    usbd_get_config_descriptor(uaa->device), 
+	    usbd_get_config_descriptor(uaa->device),
 	    (struct usb_descriptor *)ed))) {
 		if ((ed->bDescriptorType == UDESC_INTERFACE) &&
 		    (ed->bLength >= sizeof(*id))) {
 			id = (struct usb_interface_descriptor *)ed;
 			i = (id->bInterfaceNumber == iface[1]->idesc->bInterfaceNumber);
 			j = id->bAlternateSetting;
+			if (i != 0 && j > sc->sc_isoc_max_alt)
+				sc->sc_isoc_max_alt = j;
 		}
 
 		if ((ed->bDescriptorType == UDESC_ENDPOINT) &&
@@ -773,24 +806,45 @@ ubt_attach(device_t dev)
 		}
 	}
 
+	sc->sc_isoc_alt = alt_index;
+	sc->sc_isoc_alt_req = alt_index;
+
 	/* Set alt configuration on interface #1 only if we found it */
-	if (wMaxPacketSize > 0 &&
+	if (ng_usb_isoc_enable && wMaxPacketSize > 0 &&
 	    usbd_set_alt_interface_index(uaa->device, iface_index[1], alt_index)) {
 		UBT_ALERT(sc, "could not set alternate setting %d " \
 			"for interface 1!\n", alt_index);
 		goto detach;
 	}
 
-	/* Setup transfers for both interfaces */
-	if (usbd_transfer_setup(uaa->device, iface_index, sc->sc_xfer, ubt_config,
-			ng_usb_isoc_enable ? UBT_N_TRANSFER : UBT_IF_1_ISOC_DT_RD1,
-			sc, &sc->sc_if_mtx)) {
-		UBT_ALERT(sc, "could not allocate transfers\n");
+	/* Setup transfers for interface #0 */
+	if (usbd_transfer_setup(uaa->device, &iface_index[0], sc->sc_xfer,
+			ubt_config, UBT_IF_1_ISOC_DT_RD1, sc, &sc->sc_if_mtx)) {
+		UBT_ALERT(sc, "could not allocate interface 0 transfers\n");
 		goto detach;
+	}
+
+	/* Setup transfers for interface #1 independently so altsetting can switch */
+	if (ng_usb_isoc_enable && alt_index > 0) {
+		if (usbd_transfer_setup(uaa->device, &iface_index[1],
+				&sc->sc_xfer[UBT_IF_1_ISOC_DT_RD1],
+				ubt_isoc_config,
+				UBT_N_TRANSFER - UBT_IF_1_ISOC_DT_RD1,
+				sc, &sc->sc_if_mtx)) {
+			UBT_ALERT(sc,
+			    "could not allocate interface 1 transfers\n");
+			goto detach;
+		}
 	}
 
 	/* Claim second interface belonging to the Bluetooth part */
 	usbd_set_parent_iface(uaa->device, iface_index[1], uaa->info.bIfaceIndex);
+
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "isoc_alt", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
+	    ubt_sysctl_isoc_alt, "I",
+	    "USB interface 1 isochronous alternate setting");
 
 	return (0); /* success */
 
@@ -815,14 +869,28 @@ ubt_detach(device_t dev)
 	if (node != NULL) {
 		sc->sc_node = NULL;
 		NG_NODE_REALLY_DIE(node);
-		ng_rmnode_self(node);
+		NG_NODE_REF(node);
+		/* No shutdown was queued if the Netgraph allocation failed. */
+		while (ng_rmnode_self(node) == ENOMEM)
+			pause("ubtmem", 1);
+		/*
+		 * ng_rmnode_self() is asynchronous. Wait for shutdown to run:
+		 * it clears the private pointer only after disconnect has
+		 * queued STOP_ALL. Without this, a deferred disconnect could
+		 * lock a destroyed mutex and drain freed transfers after we
+		 * release the softc below.
+		 */
+		while (NG_NODE_PRIVATE(node) != NULL)
+			pause("ubtdet", 1);
+		NG_NODE_UNREF(node);
 	}
 
-	/* Make sure ubt_task in gone */
-	taskqueue_drain(taskqueue_swi, &sc->sc_task);
+	/* Make sure ubt_task is gone */
+	taskqueue_drain(taskqueue_thread, &sc->sc_task);
 
 	/* Free USB transfers, if any */
 	usbd_transfer_unsetup(sc->sc_xfer, UBT_N_TRANSFER);
+	NG_FREE_M(sc->sc_isoc_in_buffer);
 
 	/* Destroy queues */
 	UBT_NG_LOCK(sc);
@@ -836,6 +904,27 @@ ubt_detach(device_t dev)
 
 	return (0);
 } /* ubt_detach */
+
+/*
+ * Synchronously clear any stale data toggle/stall on the probe interrupt
+ * endpoint using a zero-frame USB transfer before submitting a command.
+ */
+
+static void
+ubt_probe_clear_stall_callback(struct usb_xfer *xfer, usb_error_t error)
+{
+	(void)error;
+	switch (USB_GET_STATE(xfer)) {
+	case USB_ST_SETUP:
+		usbd_xfer_set_frames(xfer, 0);
+		usbd_transfer_submit(xfer);
+		break;
+
+	default:
+		wakeup(usbd_xfer_softc(xfer));
+		break;
+	}
+} /* ubt_probe_clear_stall_callback */
 
 /*
  * Called when incoming interrupt transfer (HCI event) has completed, i.e.
@@ -900,7 +989,7 @@ submit_next:
 	}
 } /* ubt_probe_intr_callback */
 
-/* 
+/*
  * Called when outgoing control request (HCI command) has completed, i.e.
  * HCI command was sent to the device.
  * USB context.
@@ -973,7 +1062,7 @@ send_next:
 	}
 } /* ubt_ctrl_write_callback */
 
-/* 
+/*
  * Called when incoming interrupt transfer (HCI event) has completed, i.e.
  * HCI event was received from the device.
  * USB context.
@@ -1292,12 +1381,14 @@ ubt_isoc_read_one_frame(struct usb_xfer *xfer, int frame_no)
 	struct ubt_softc	*sc = usbd_xfer_softc(xfer);
 	struct usb_page_cache	*pc;
 	struct mbuf		*m;
-	int			len, want, got, total;
+	int			len, want, got, total, offset;
 
 	/* Get existing SCO reassembly buffer */
 	pc = usbd_xfer_get_frame(xfer, 0);
 	m = sc->sc_isoc_in_buffer;
+	sc->sc_isoc_in_buffer = NULL;
 	total = usbd_xfer_frame_len(xfer, frame_no);
+	offset = frame_no * usbd_xfer_max_framelen(xfer);
 
 	/* While we have data in the frame */
 	while (total > 0) {
@@ -1321,7 +1412,7 @@ ubt_isoc_read_one_frame(struct usb_xfer *xfer, int frame_no)
 			want = sizeof(ng_hci_scodata_pkt_t);
 		} else {
 			/*
-			 * Check if we have SCO header and if so 
+			 * Check if we have SCO header and if so
 			 * adjust amount of data we want
 			 */
 			got = m->m_pkthdr.len;
@@ -1336,15 +1427,22 @@ ubt_isoc_read_one_frame(struct usb_xfer *xfer, int frame_no)
 		if (got + len > want)
 			len = want - got;
 
-		usbd_copy_out(pc, frame_no * usbd_xfer_max_framelen(xfer),
+		if (want > MCLBYTES || len <= 0) {
+			UBT_STAT_IERROR(sc);
+			NG_FREE_M(m);
+			return (-1);
+		}
+
+		usbd_copy_out(pc, offset,
 			mtod(m, uint8_t *) + m->m_pkthdr.len, len);
 
-		m->m_pkthdr.len += len;
-		m->m_len += len;
+		m->m_len = (m->m_pkthdr.len += len);
+		offset += len;
 		total -= len;
 
-		/* Check if we got everything we wanted, if not - continue */
-		if (got != want)
+		/* The header can reveal more bytes to receive. */
+		if (m->m_len < sizeof(ng_hci_scodata_pkt_t) || m->m_len !=
+		    sizeof(ng_hci_scodata_pkt_t) + mtod(m, ng_hci_scodata_pkt_t *)->length)
 			continue;
 
 		/* If we got here then we got complete SCO frame */
@@ -1503,12 +1601,12 @@ ubt_fwd_mbuf_up(ubt_softc_p sc, struct mbuf **m)
 
 /****************************************************************************
  ****************************************************************************
- **                                 Glue 
+ **                                 Glue
  ****************************************************************************
  ****************************************************************************/
 
 /*
- * Schedule glue task. Should be called with sc_ng_mtx held. 
+ * Schedule glue task. Should be called with sc_ng_mtx held.
  * Netgraph context.
  */
 
@@ -1537,7 +1635,8 @@ ubt_task_schedule(ubt_softc_p sc, int action)
 
 	if (action != 0) {
 		if ((action & UBT_FLAG_T_STOP_ALL) != 0)
-			sc->sc_task_flags &= ~UBT_FLAG_T_START_ALL;
+			sc->sc_task_flags &= ~(UBT_FLAG_T_START_ALL |
+			    UBT_FLAG_T_START_CTRL | UBT_FLAG_T_START_BULK);
 
 		sc->sc_task_flags |= action;
 	}
@@ -1545,13 +1644,91 @@ ubt_task_schedule(ubt_softc_p sc, int action)
 	if (sc->sc_task_flags & UBT_FLAG_T_PENDING)
 		return;
 
-	if (taskqueue_enqueue(taskqueue_swi, &sc->sc_task) == 0) {
+	/*
+	 * Use the sleepable thread queue: the STOP path calls
+	 * usbd_transfer_drain(), which can sleep. Running it in the SWI
+	 * ithread would sleep in a non-sleepable context.
+	 */
+	if (taskqueue_enqueue(taskqueue_thread, &sc->sc_task) == 0) {
 		sc->sc_task_flags |= UBT_FLAG_T_PENDING;
 		return;
 	}
 
 	/* XXX: i think this should never happen */
 } /* ubt_task_schedule */
+
+static int
+ubt_sysctl_isoc_alt(SYSCTL_HANDLER_ARGS)
+{
+	ubt_softc_p	sc = arg1;
+	int		val, error;
+
+	val = sc->sc_isoc_alt;
+	error = sysctl_handle_int(oidp, &val, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+
+	if (val < 0 || val > sc->sc_isoc_max_alt)
+		return (EINVAL);
+
+	UBT_NG_LOCK(sc);
+	sc->sc_isoc_alt_req = (uint8_t)val;
+	ubt_task_schedule(sc, UBT_FLAG_T_SET_ISOC_ALT);
+	UBT_NG_UNLOCK(sc);
+
+	return (0);
+} /* ubt_sysctl_isoc_alt */
+
+static void
+ubt_apply_isoc_alt(ubt_softc_p sc, uint8_t alt)
+{
+	int	i, hook_up;
+
+	for (i = UBT_IF_1_ISOC_DT_RD1; i < UBT_N_TRANSFER; i++)
+		usbd_transfer_drain(sc->sc_xfer[i]);
+
+	usbd_transfer_unsetup(&sc->sc_xfer[UBT_IF_1_ISOC_DT_RD1],
+	    UBT_N_TRANSFER - UBT_IF_1_ISOC_DT_RD1);
+
+	mtx_lock(&sc->sc_if_mtx);
+	NG_FREE_M(sc->sc_isoc_in_buffer);
+	mtx_unlock(&sc->sc_if_mtx);
+
+	UBT_NG_LOCK(sc);
+	NG_BT_MBUFQ_DRAIN(&sc->sc_scoq);
+	UBT_NG_UNLOCK(sc);
+
+	if (usbd_set_alt_interface_index(sc->sc_udev,
+	    sc->sc_isoc_iface_index, alt) != 0) {
+		UBT_ALERT(sc, "could not switch interface 1 to alt %u\n", alt);
+		return;
+	}
+	sc->sc_isoc_alt = alt;
+
+	if (!ng_usb_isoc_enable || alt == 0)
+		return;
+
+	if (usbd_transfer_setup(sc->sc_udev, &sc->sc_isoc_iface_index,
+	    &sc->sc_xfer[UBT_IF_1_ISOC_DT_RD1], ubt_isoc_config,
+	    UBT_N_TRANSFER - UBT_IF_1_ISOC_DT_RD1, sc, &sc->sc_if_mtx) != 0) {
+		UBT_ALERT(sc, "could not re-setup isoc transfers for alt %u\n",
+		    alt);
+		return;
+	}
+
+	UBT_NG_LOCK(sc);
+	hook_up = (sc->sc_hook != NULL);
+	UBT_NG_UNLOCK(sc);
+
+	if (hook_up) {
+		mtx_lock(&sc->sc_if_mtx);
+		ubt_xfer_start(sc, UBT_IF_1_ISOC_DT_RD1);
+		ubt_xfer_start(sc, UBT_IF_1_ISOC_DT_RD2);
+		ubt_xfer_start(sc, UBT_IF_1_ISOC_DT_WR1);
+		ubt_xfer_start(sc, UBT_IF_1_ISOC_DT_WR2);
+		mtx_unlock(&sc->sc_if_mtx);
+	}
+} /* ubt_apply_isoc_alt */
 
 /*
  * Glue task. Examines sc_task_flags and does things depending on it.
@@ -1563,10 +1740,12 @@ ubt_task(void *context, int pending)
 {
 	ubt_softc_p	sc = context;
 	int		task_flags, i;
+	uint8_t		alt_req;
 
 	UBT_NG_LOCK(sc);
 	task_flags = sc->sc_task_flags;
 	sc->sc_task_flags = 0;
+	alt_req = sc->sc_isoc_alt_req;
 	UBT_NG_UNLOCK(sc);
 
 	/*
@@ -1575,9 +1754,17 @@ ubt_task(void *context, int pending)
 	 * same loop. usbd_transfer_drain() will do appropriate locking.
 	 */
 
-	if (task_flags & UBT_FLAG_T_STOP_ALL)
+	if (task_flags & UBT_FLAG_T_STOP_ALL) {
 		for (i = 0; i < UBT_N_TRANSFER; i ++)
 			usbd_transfer_drain(sc->sc_xfer[i]);
+		mtx_lock(&sc->sc_if_mtx);
+		NG_FREE_M(sc->sc_isoc_in_buffer);
+		mtx_unlock(&sc->sc_if_mtx);
+	}
+
+	if ((task_flags & UBT_FLAG_T_SET_ISOC_ALT) &&
+	    !(task_flags & UBT_FLAG_T_STOP_ALL))
+		ubt_apply_isoc_alt(sc, alt_req);
 
 	/* Start incoming interrupt and bulk, and all isoc. USB transfers */
 	if (task_flags & UBT_FLAG_T_START_ALL) {
@@ -1586,6 +1773,17 @@ ubt_task(void *context, int pending)
 		 */
 
 		mtx_lock(&sc->sc_if_mtx);
+
+		/*
+		 * Resynchronize host and device data toggles to DATA0 before
+		 * starting interface #0 interrupt/bulk pipes. Cancelling active
+		 * transfers on disconnect causes xHCI to drop and re-add the
+		 * endpoint context (resetting only the host toggle), which
+		 * otherwise silently drops the first HCI event after restart.
+		 */
+		usbd_xfer_set_stall(sc->sc_xfer[UBT_IF_0_INTR_DT_RD]);
+		usbd_xfer_set_stall(sc->sc_xfer[UBT_IF_0_BULK_DT_RD]);
+		usbd_xfer_set_stall(sc->sc_xfer[UBT_IF_0_BULK_DT_WR]);
 
 		ubt_xfer_start(sc, UBT_IF_0_INTR_DT_RD);
 		ubt_xfer_start(sc, UBT_IF_0_BULK_DT_RD);
@@ -1605,7 +1803,7 @@ ubt_task(void *context, int pending)
 		mtx_unlock(&sc->sc_if_mtx);
 	}
 
- 	/* Start outgoing control transfer */
+	/* Start outgoing control transfer */
 	if (task_flags & UBT_FLAG_T_START_CTRL) {
 		mtx_lock(&sc->sc_if_mtx);
 		ubt_xfer_start(sc, UBT_IF_0_CTRL_DT_WR);
@@ -1815,6 +2013,10 @@ ng_ubt_rcvmsg(node_p node, item_p item, hook_p lasthook)
 
 			queue = ((ng_ubt_node_qlen_ep *) (msg->data))->queue;
 			qlen = ((ng_ubt_node_qlen_ep *) (msg->data))->qlen;
+			if (qlen < 0) {
+				error = EINVAL;
+				break;
+			}
 
 			switch (queue) {
 			case NGM_UBT_NODE_QUEUE_CMD:
@@ -1892,6 +2094,35 @@ ng_ubt_rcvmsg(node_p node, item_p item, hook_p lasthook)
 			UBT_STAT_RESET(sc);
 			break;
 
+		case NGM_UBT_NODE_SET_ISOC_ALT: {
+			ng_ubt_node_isoc_alt_ep	alt;
+
+			if (msg->header.arglen != sizeof(alt)) {
+				error = EMSGSIZE;
+				break;
+			}
+			alt = *((ng_ubt_node_isoc_alt_ep *)(msg->data));
+			if (alt > sc->sc_isoc_max_alt) {
+				error = EINVAL;
+				break;
+			}
+			UBT_NG_LOCK(sc);
+			sc->sc_isoc_alt_req = (uint8_t)alt;
+			ubt_task_schedule(sc, UBT_FLAG_T_SET_ISOC_ALT);
+			UBT_NG_UNLOCK(sc);
+		} break;
+
+		case NGM_UBT_NODE_GET_ISOC_ALT:
+			NG_MKRESPONSE(rsp, msg, sizeof(ng_ubt_node_isoc_alt_ep),
+			    M_NOWAIT);
+			if (rsp == NULL) {
+				error = ENOMEM;
+				break;
+			}
+			*((ng_ubt_node_isoc_alt_ep *)(rsp->data)) =
+			    sc->sc_isoc_alt;
+			break;
+
 		default:
 			error = EINVAL;
 			break;
@@ -1930,34 +2161,45 @@ ng_ubt_rcvdata(hook_p hook, item_p item)
 	/* Deatch mbuf and get HCI frame type */
 	NGI_GET_M(item, m);
 
+	/* Make sure the frame-type byte is contiguous before reading it. */
+	m = m_pullup(m, 1);
+	if (m == NULL) {
+		error = ENOMEM;
+		goto done;
+	}
+
 	/*
 	 * Minimal size of the HCI frame is 4 bytes: 1 byte frame type,
 	 * 2 bytes connection handle and at least 1 byte of length.
-	 * Panic on data frame that has size smaller than 4 bytes (it
-	 * should not happen)
+	 * Drop malformed frames rather than panic: a peer node can supply
+	 * arbitrary sizes.
 	 */
-
-	if (m->m_pkthdr.len < 4)
-		panic("HCI frame size is too small! pktlen=%d\n",
-			m->m_pkthdr.len);
+	if (m->m_pkthdr.len < 4) {
+		NG_FREE_M(m);
+		error = EINVAL;
+		goto done;
+	}
 
 	/* Process HCI frame */
-	switch (*mtod(m, uint8_t *)) {	/* XXX call m_pullup ? */
+	switch (*mtod(m, uint8_t *)) {
 	case NG_HCI_CMD_PKT:
-		if (m->m_pkthdr.len - 1 > (int)UBT_CTRL_BUFFER_SIZE)
-			panic("HCI command frame size is too big! " \
-				"buffer size=%zd, packet len=%d\n",
-				UBT_CTRL_BUFFER_SIZE, m->m_pkthdr.len);
+		if (m->m_pkthdr.len - 1 >
+		    (int)(UBT_CTRL_BUFFER_SIZE - sizeof(struct usb_device_request))) {
+			NG_FREE_M(m);
+			error = EINVAL;
+			goto done;
+		}
 
 		q = &sc->sc_cmdq;
 		action = UBT_FLAG_T_START_CTRL;
 		break;
 
 	case NG_HCI_ACL_DATA_PKT:
-		if (m->m_pkthdr.len - 1 > UBT_BULK_WRITE_BUFFER_SIZE)
-			panic("ACL data frame size is too big! " \
-				"buffer size=%d, packet len=%d\n",
-				UBT_BULK_WRITE_BUFFER_SIZE, m->m_pkthdr.len);
+		if (m->m_pkthdr.len - 1 > UBT_BULK_WRITE_BUFFER_SIZE) {
+			NG_FREE_M(m);
+			error = EINVAL;
+			goto done;
+		}
 
 		q = &sc->sc_aclq;
 		action = UBT_FLAG_T_START_BULK;
@@ -1982,7 +2224,7 @@ ng_ubt_rcvdata(hook_p hook, item_p item)
 	if (NG_BT_MBUFQ_FULL(q)) {
 		NG_BT_MBUFQ_DROP(q);
 		UBT_NG_UNLOCK(sc);
-		
+
 		UBT_ERR(sc, "Dropping HCI frame 0x%02x, len=%d. Queue full\n",
 			*mtod(m, uint8_t *), m->m_pkthdr.len);
 

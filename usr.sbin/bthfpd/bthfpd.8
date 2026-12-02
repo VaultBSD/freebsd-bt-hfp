@@ -1,0 +1,61 @@
+.\" SPDX-License-Identifier: BSD-2-Clause
+.Dd December 2, 2026
+.Dt BTHFPD 8
+.Os
+.Sh NAME
+.Nm bthfpd
+.Nd Bluetooth Hands-Free (HFP) and Headset (HSP) audio gateway daemon
+.Sh SYNOPSIS
+.Nm
+.Fl d Ar bdaddr
+.Op Fl u Ar hci_node
+.Op Fl b Ar ubt_node
+.Op Fl p Cm auto | hfp | hsp
+.Op Fl c Cm auto | msbc | cvsd
+.Op Fl n Ar dsp_name
+.Op Fl kfv
+.Sh DESCRIPTION
+The
+.Nm
+daemon connects to a Bluetooth headset (such as Apple AirPods Pro 2) over
+RFCOMM using the Hands-Free Profile (HFP 1.7/1.8) or Headset Profile (HSP)
+and bridges full-duplex eSCO/SCO voice audio (16 kHz mSBC wideband or 8 kHz
+CVSD) to an OSS audio device created via
+.Xr cuse 3
+at
+.Pa /dev/dsp.bthfp .
+.Sh OPTIONS
+.Bl -tag -width indent
+.It Fl d Ar bdaddr
+Bluetooth address of the remote headset.
+.It Fl u Ar hci_node
+HCI Netgraph node name (default
+.Dq ubt0hci ) .
+.It Fl b Ar ubt_node
+USB Bluetooth driver node name (default
+.Dq ubt0 ) .
+.It Fl p Cm auto | hfp | hsp
+Select profile mode (default
+.Cm auto ,
+which prefers HFP over HSP).
+.It Fl c Cm auto | msbc | cvsd
+Select voice codec preference (default
+.Cm auto ,
+which negotiates 16 kHz mSBC when supported).
+.It Fl n Ar dsp_name
+OSS device name under
+.Pa /dev
+(default
+.Dq dsp.bthfp ) .
+.It Fl k
+Keep the eSCO voice link open continuously instead of opening on demand.
+.It Fl f
+Stay in the foreground.
+.It Fl v
+Enable verbose AT and eSCO diagnostics.
+.El
+.Sh SEE ALSO
+.Xr cuse 3 ,
+.Xr ng_btsocket 4 ,
+.Xr ng_hci 4 ,
+.Xr ng_ubt 4

@@ -1,0 +1,47 @@
+#!/bin/sh
+
+# PROVIDE: bthfpd
+# REQUIRE: DAEMON bluetooth hcsecd sdpd
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name="bthfpd"
+rcvar="bthfpd_enable"
+desc="Bluetooth HFP/HSP hands-free audio bridge daemon"
+
+load_rc_config $name
+
+: ${bthfpd_enable:="NO"}
+: ${bthfpd_device:=""}
+: ${bthfpd_hci:="ubt0"}
+: ${bthfpd_profile:="hfp"}
+: ${bthfpd_codec:="msbc"}
+: ${bthfpd_dsp:="dsp.bthfp"}
+: ${bthfpd_flags:=""}
+
+pidfile="/var/run/${name}.pid"
+command="/usr/sbin/daemon"
+procname="%%PREFIX%%/sbin/${name}"
+start_precmd="${name}_prestart"
+
+bthfpd_prestart()
+{
+	if [ -z "${bthfpd_device}" ]; then
+		err 1 "bthfpd_device must be set to the headset BD_ADDR or host name"
+	fi
+
+	if ! kldstat -q -m cuse; then
+		kldload cuse || err 1 "failed to load cuse kernel module"
+	fi
+
+	# Ensure the Netgraph SCO hook is connected even on unpatched /etc/rc.d/bluetooth
+	if ! /usr/sbin/ngctl info "${bthfpd_hci}hci:sco" >/dev/null 2>&1; then
+		/usr/sbin/ngctl connect "${bthfpd_hci}hci:" btsock_sco: sco "${bthfpd_hci}sco" || \
+			warn "could not connect ${bthfpd_hci}hci:sco to btsock_sco"
+	fi
+}
+
+command_args="-P ${pidfile} -r -t ${name} ${procname} -f -u ${bthfpd_hci}hci -b ${bthfpd_hci} -d ${bthfpd_device} -p ${bthfpd_profile} -c ${bthfpd_codec} -n ${bthfpd_dsp} ${bthfpd_flags}"
+
+run_rc_command "$1"

@@ -1,0 +1,43 @@
+[
+{ type: install
+  message: <<EOM
+freebsd-bt-hfp-kmod installs patched Netgraph Bluetooth modules into %%KMODDIR%%
+(ng_hci.ko, ng_btsocket.ko, ng_ubt_hfp.ko), along with %%PREFIX%%/sbin/bthfpd,
+%%PREFIX%%/sbin/btssp-pair, and %%PREFIX%%/etc/rc.d/bthfpd.
+
+Because ng_btsocket.ko registers a protocol family that cannot be unloaded
+while booted, and rc.d/kld runs before rc.d/devmatch and rc.d/devd, load
+the patched modules via /etc/rc.conf and block stock ng_ubt from devmatch:
+
+  sysrc kld_list+="%%KMODDIR%%/ng_hci.ko %%KMODDIR%%/ng_btsocket.ko %%KMODDIR%%/ng_ubt_hfp.ko cuse"
+  sysrc devmatch_blocklist+="ng_ubt"
+  sysrc hcsecd_enable="YES"
+  sysrc sdpd_enable="YES"
+
+Rebuild linker hints and reboot so the patched modules attach to your
+Bluetooth USB adapter:
+
+  kldxref %%KMODDIR%%
+  shutdown -r now
+
+After reboot, verify the overlay and Netgraph SCO hook:
+
+  kldstat -v | grep -E 'ng_hci|ng_btsocket|ng_ubt'
+  ngctl show ubt0hci:
+
+Put your headset (e.g. AirPods Pro 2) into pairing mode, discover and pair it:
+
+  hccontrol -n ubt0hci inquiry
+  btssp-pair -d <bdaddr>
+  service hcsecd restart
+
+Enable and start bthfpd (exposes OSS /dev/dsp.bthfp via cuse(3)):
+
+  sysrc bthfpd_enable="YES"
+  sysrc bthfpd_device="<bdaddr>"
+  sysrc bthfpd_profile="hfp"
+  sysrc bthfpd_codec="msbc"
+  service bthfpd start
+EOM
+}
+]

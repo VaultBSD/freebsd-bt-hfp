@@ -1,0 +1,971 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Copyright (c) 2026 Vasyl
+ * All rights reserved.
+ */
+
+#include <sys/param.h>
+#include <sys/endian.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/sysctl.h>
+
+#define L2CAP_SOCKET_CHECKED 1
+#include <bluetooth.h>
+#include <cuse.h>
+#include <err.h>
+#include <errno.h>
+#include <netgraph/bluetooth/include/ng_ubt.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "at.h"
+#include "bthfpd.h"
+
+static struct bthfpd_state g_state;
+
+void
+bthfpd_log(int verbose_only, const char *fmt, ...)
+{
+	va_list ap;
+
+	if (verbose_only && !g_state.cfg.verbose)
+		return;
+	va_start(ap, fmt);
+	vfprintf(stderr, fmt, ap);
+	va_end(ap);
+	fflush(stderr);
+}
+
+static void
+on_signal(int sig __unused)
+{
+
+	g_state.running = 0;
+}
+
+static int
+write_all(int fd, const void *buf, size_t len)
+{
+	const uint8_t *p = buf;
+	size_t off = 0;
+
+	while (off < len) {
+		ssize_t n = write(fd, p + off, len - off);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			return (-1);
+		}
+		off += (size_t)n;
+	}
+	return (0);
+}
+
+static void
+set_ubt_isoc_alt(const char *ubt_node, int alt)
+{
+	char sysctl_name[64];
+	int unit = 0;
+	int cur = -1;
+	size_t len = sizeof(cur);
+
+	if (sscanf(ubt_node, "ubt%d", &unit) != 1)
+		return;
+	snprintf(sysctl_name, sizeof(sysctl_name), "dev.ubt.%d.isoc_alt", unit);
+	if (sysctlbyname(sysctl_name, &cur, &len, NULL, 0) != 0)
+		return;
+	if (cur == alt)
+		return;
+	if (sysctlbyname(sysctl_name, NULL, NULL, &alt, sizeof(alt)) == 0) {
+		bthfpd_log(0, "switched %s to %d\n", sysctl_name, alt);
+		usleep(20000);
+	}
+}
+
+static int
+open_esco_socket(struct bthfpd_state *st, int codec,
+    struct ng_btsocket_sco_esco_info *info)
+{
+	struct sockaddr_sco sa;
+	uint16_t voice;
+	socklen_t optlen;
+	int fd, mtu = 0;
+
+	if (codec == HFP_CODEC_MSBC)
+		set_ubt_isoc_alt(st->cfg.ubt_node, 6);
+	else
+		set_ubt_isoc_alt(st->cfg.ubt_node, 2);
+
+	fd = socket(PF_BLUETOOTH, SOCK_SEQPACKET, BLUETOOTH_PROTO_SCO);
+	if (fd < 0) {
+		warn("socket(BLUETOOTH_PROTO_SCO)");
+		return (-1);
+	}
+
+	voice = (codec == HFP_CODEC_MSBC) ?
+	    NG_HCI_VOICE_TRANSPARENT : NG_HCI_VOICE_CVSD;
+	if (setsockopt(fd, SOL_SCO, SO_SCO_VOICE, &voice, sizeof(voice)) < 0)
+		warn("setsockopt(SO_SCO_VOICE=%#x)", voice);
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sco_len = sizeof(sa);
+	sa.sco_family = AF_BLUETOOTH;
+	memcpy(&sa.sco_bdaddr, &st->local_bdaddr, sizeof(sa.sco_bdaddr));
+	if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+		warn("bind(SCO)");
+		close(fd);
+		return (-1);
+	}
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sco_len = sizeof(sa);
+	sa.sco_family = AF_BLUETOOTH;
+	memcpy(&sa.sco_bdaddr, &st->cfg.remote_bdaddr, sizeof(sa.sco_bdaddr));
+
+	bthfpd_log(0, "opening eSCO audio link (%s, voice=%#04x)...\n",
+	    (codec == HFP_CODEC_MSBC) ? "mSBC 16kHz" : "CVSD 8kHz", voice);
+
+	if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+		warn("connect(SCO)");
+		close(fd);
+		return (-1);
+	}
+
+	memset(info, 0, sizeof(*info));
+	optlen = sizeof(*info);
+	if (getsockopt(fd, SOL_SCO, SO_SCO_ESCO_INFO, info, &optlen) == 0) {
+		bthfpd_log(0,
+		    "eSCO connected: handle=%u link_type=%#x rx=%u tx=%u "
+		    "air_mode=%#x\n",
+		    info->con_handle, info->link_type, info->rx_pkt_len,
+		    info->tx_pkt_len, info->air_mode);
+	} else {
+		optlen = sizeof(mtu);
+		if (getsockopt(fd, SOL_SCO, SO_SCO_MTU, &mtu, &optlen) == 0) {
+			info->rx_pkt_len = (uint16_t)mtu;
+			info->tx_pkt_len = (uint16_t)mtu;
+		}
+	}
+
+	if (info->tx_pkt_len == 0)
+		info->tx_pkt_len = (codec == HFP_CODEC_MSBC) ? 60 : 48;
+
+	return (fd);
+}
+
+static void
+timespec_add_ns(struct timespec *ts, long ns)
+{
+
+	ts->tv_nsec += ns;
+	while (ts->tv_nsec >= 1000000000L) {
+		ts->tv_nsec -= 1000000000L;
+		ts->tv_sec++;
+	}
+}
+
+static long
+timespec_diff_us(const struct timespec *a, const struct timespec *b)
+{
+
+	return ((a->tv_sec - b->tv_sec) * 1000000L +
+	    (a->tv_nsec - b->tv_nsec) / 1000L);
+}
+
+static void
+pump_sco_loop(struct bthfpd_state *st, int sco_fd, int codec,
+    const struct ng_btsocket_sco_esco_info *info)
+{
+	struct pollfd pfd;
+	struct timespec next_tx, now;
+	uint8_t rxbuf[256], txbuf[96];
+	int16_t pcm_rx[MSBC_SAMPLES_PER_FRAME * 4];
+	int16_t pcm_tx[MSBC_SAMPLES_PER_FRAME];
+	size_t tx_bytes, tx_samples;
+	long interval_ns;
+
+	msbc_enc_init(&st->msbc_enc);
+	msbc_dec_init(&st->msbc_dec);
+
+	if (codec == HFP_CODEC_MSBC) {
+		tx_bytes = MSBC_ESCO_PACKET_BYTES;
+		tx_samples = MSBC_SAMPLES_PER_FRAME;
+		interval_ns = 7500000L;	/* 7.5 ms */
+	} else {
+		tx_bytes = info->tx_pkt_len;
+		if (tx_bytes < 16 || tx_bytes > sizeof(txbuf))
+			tx_bytes = 48;
+		tx_bytes &= ~1U;
+		tx_samples = tx_bytes / sizeof(int16_t);
+		interval_ns = (long)(tx_samples * 1000000000L / 8000L);
+	}
+
+	clock_gettime(CLOCK_MONOTONIC, &next_tx);
+
+	while (st->running) {
+		bool want;
+		int r;
+
+		pthread_mutex_lock(&st->lock);
+		want = st->sco_want && st->slc_ready;
+		pthread_mutex_unlock(&st->lock);
+		if (!want)
+			break;
+
+		pfd.fd = sco_fd;
+		pfd.events = POLLIN;
+		pfd.revents = 0;
+
+		r = poll(&pfd, 1, 2);
+		if (r < 0 && errno != EINTR)
+			break;
+		if (r > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)
+			break;
+		if (r > 0 && (pfd.revents & POLLIN) != 0) {
+			ssize_t n = recv(sco_fd, rxbuf, sizeof(rxbuf), 0);
+			if (n <= 0)
+				break;
+			if (codec == HFP_CODEC_MSBC) {
+				int ns = msbc_decode_esco_stream(&st->msbc_dec,
+				    rxbuf, (size_t)n, pcm_rx, nitems(pcm_rx));
+				if (ns > 0) {
+					pthread_mutex_lock(&st->audio_mtx);
+					bthfpd_ring_push(&st->rx_ring, pcm_rx,
+					    (size_t)ns);
+					pthread_mutex_unlock(&st->audio_mtx);
+					cuse_poll_wakeup();
+				}
+			} else {
+				size_t ns = (size_t)n / sizeof(int16_t);
+				size_t k;
+				for (k = 0; k < ns && k < nitems(pcm_rx); k++)
+					pcm_rx[k] = (int16_t)le16dec(rxbuf + k * 2);
+				pthread_mutex_lock(&st->audio_mtx);
+				bthfpd_ring_push(&st->rx_ring, pcm_rx, k);
+				pthread_mutex_unlock(&st->audio_mtx);
+				cuse_poll_wakeup();
+			}
+		}
+
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		if (timespec_diff_us(&now, &next_tx) >= 0) {
+			size_t got, i;
+
+			memset(pcm_tx, 0, sizeof(pcm_tx));
+			pthread_mutex_lock(&st->audio_mtx);
+			got = bthfpd_ring_pop(&st->tx_ring, pcm_tx, tx_samples);
+			pthread_mutex_unlock(&st->audio_mtx);
+			(void)got;
+
+			if (codec == HFP_CODEC_MSBC) {
+				msbc_encode_esco(&st->msbc_enc, pcm_tx, txbuf);
+			} else {
+				for (i = 0; i < tx_samples; i++)
+					le16enc(txbuf + i * 2,
+					    (uint16_t)pcm_tx[i]);
+			}
+
+			if (send(sco_fd, txbuf, tx_bytes, 0) < 0) {
+				if (errno != ENOBUFS && errno != EAGAIN)
+					break;
+			}
+			timespec_add_ns(&next_tx, interval_ns);
+			if (timespec_diff_us(&now, &next_tx) > 50000L)
+				next_tx = now;
+		}
+	}
+}
+
+static void *
+sco_thread_fn(void *arg)
+{
+	struct bthfpd_state *st = arg;
+
+	while (st->running) {
+		struct ng_btsocket_sco_esco_info info;
+		int codec, fd;
+		bool need_bcs = false;
+
+		pthread_mutex_lock(&st->lock);
+		while (st->running && (!st->sco_want || !st->slc_ready)) {
+			struct timespec ts;
+
+			clock_gettime(CLOCK_REALTIME, &ts);
+			ts.tv_sec += 1;
+			pthread_cond_timedwait(&st->sco_cv, &st->lock, &ts);
+		}
+		if (!st->running) {
+			pthread_mutex_unlock(&st->lock);
+			break;
+		}
+
+		if (st->active_profile == BTHFPD_PROFILE_HFP &&
+		    st->codec_neg_enabled && st->bcs_confirmed == 0) {
+			codec = (st->hf_supports_msbc &&
+			    st->cfg.codec_pref != BTHFPD_CODEC_CVSD) ?
+			    HFP_CODEC_MSBC : HFP_CODEC_CVSD;
+			st->bcs_pending = codec;
+			need_bcs = true;
+		} else {
+			codec = (st->bcs_confirmed != 0) ?
+			    st->bcs_confirmed : st->active_codec;
+		}
+		pthread_mutex_unlock(&st->lock);
+
+		if (need_bcs) {
+			char msg[32];
+			int n, tries;
+
+			n = bthfpd_at_format_bcs(msg, sizeof(msg), codec);
+			if (n > 0 && st->rfcomm_fd >= 0) {
+				bthfpd_log(0, "TX AT: +BCS: %d\n", codec);
+				write_all(st->rfcomm_fd, msg, (size_t)n);
+			}
+			for (tries = 0; tries < 30 && st->running; tries++) {
+				pthread_mutex_lock(&st->lock);
+				if (st->bcs_confirmed != 0 || !st->sco_want) {
+					codec = st->bcs_confirmed;
+					pthread_mutex_unlock(&st->lock);
+					break;
+				}
+				pthread_mutex_unlock(&st->lock);
+				usleep(100000);
+			}
+			if (st->bcs_confirmed == 0) {
+				bthfpd_log(0,
+				    "AT+BCS timeout, falling back to CVSD\n");
+				codec = HFP_CODEC_CVSD;
+			}
+		}
+
+		if (!st->running || !st->sco_want)
+			continue;
+
+		fd = open_esco_socket(st, codec, &info);
+		if (fd < 0) {
+			if (codec == HFP_CODEC_MSBC &&
+			    st->cfg.codec_pref == BTHFPD_CODEC_AUTO) {
+				bthfpd_log(0,
+				    "mSBC eSCO failed, retrying CVSD\n");
+				fd = open_esco_socket(st, HFP_CODEC_CVSD,
+				    &info);
+				codec = HFP_CODEC_CVSD;
+			}
+		}
+		if (fd < 0) {
+			sleep(1);
+			continue;
+		}
+
+		pthread_mutex_lock(&st->lock);
+		st->sco_fd = fd;
+		st->sco_active = true;
+		st->active_codec = codec;
+		pthread_mutex_unlock(&st->lock);
+
+		pump_sco_loop(st, fd, codec, &info);
+
+		pthread_mutex_lock(&st->lock);
+		st->sco_active = false;
+		st->sco_fd = -1;
+		st->bcs_confirmed = 0;
+		pthread_mutex_unlock(&st->lock);
+		close(fd);
+		bthfpd_log(0, "eSCO audio link closed\n");
+	}
+	return (NULL);
+}
+
+static int
+hci_cmd_sync(int hfd, uint16_t opcode, void *param, size_t plen, void *rp,
+    size_t rlen)
+{
+	struct bt_devreq req;
+
+	memset(&req, 0, sizeof(req));
+	req.opcode = opcode;
+	req.cparam = param;
+	req.clen = plen;
+	req.rparam = rp;
+	req.rlen = rlen;
+
+	if (bt_devreq(hfd, &req, 3) < 0)
+		return (-1);
+	if (rlen > 0 && ((uint8_t *)rp)[0] != 0)
+		return (-1);
+	return (0);
+}
+
+static void
+ensure_ssp_enabled(int hfd)
+{
+	uint8_t rp[2], orig_scan = 0x02, ssp = 0, sc = 0, zero = 0, one = 1;
+
+	memset(rp, 0, sizeof(rp));
+	if (hci_cmd_sync(hfd, NG_HCI_OPCODE(NG_HCI_OGF_HC_BASEBAND, 0x0055),
+	    NULL, 0, rp, sizeof(rp)) == 0)
+		ssp = rp[1];
+
+	memset(rp, 0, sizeof(rp));
+	if (hci_cmd_sync(hfd, NG_HCI_OPCODE(NG_HCI_OGF_HC_BASEBAND, 0x0079),
+	    NULL, 0, rp, sizeof(rp)) == 0)
+		sc = rp[1];
+
+	if (ssp == 1 && sc == 1)
+		return;
+
+	memset(rp, 0, sizeof(rp));
+	if (hci_cmd_sync(hfd, NG_HCI_OPCODE(NG_HCI_OGF_HC_BASEBAND,
+	    NG_HCI_OCF_READ_SCAN_ENABLE), NULL, 0, rp, sizeof(rp)) == 0)
+		orig_scan = rp[1];
+
+	if (orig_scan != 0)
+		(void)hci_cmd_sync(hfd, NG_HCI_OPCODE(NG_HCI_OGF_HC_BASEBAND,
+		    NG_HCI_OCF_WRITE_SCAN_ENABLE), &zero, 1, rp, 1);
+	if (ssp != 1)
+		(void)hci_cmd_sync(hfd, NG_HCI_OPCODE(NG_HCI_OGF_HC_BASEBAND,
+		    NG_HCI_OCF_WRITE_SIMPLE_PAIRING), &one, 1, rp, 1);
+	if (sc != 1)
+		(void)hci_cmd_sync(hfd, NG_HCI_OPCODE(NG_HCI_OGF_HC_BASEBAND,
+		    NG_HCI_OCF_WRITE_SECURE_CONNECTIONS_HOST_SUPPORT),
+		    &one, 1, rp, 1);
+	if (orig_scan != 0)
+		(void)hci_cmd_sync(hfd, NG_HCI_OPCODE(NG_HCI_OGF_HC_BASEBAND,
+		    NG_HCI_OCF_WRITE_SCAN_ENABLE), &orig_scan, 1, rp, 1);
+}
+
+static int
+wait_hci_event(int hfd, uint8_t want_evt, uint16_t handle, uint8_t *out_status,
+    uint8_t *out_enc)
+{
+	struct timespec start, now;
+
+	clock_gettime(CLOCK_MONOTONIC, &start);
+	while (g_state.running) {
+		uint8_t buf[258];
+		ng_hci_event_pkt_t *hdr;
+		ssize_t n;
+
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		if (now.tv_sec - start.tv_sec >= 5)
+			return (-1);
+
+		n = bt_devrecv(hfd, buf, sizeof(buf), 1);
+		if (n < 0) {
+			if (errno == ETIMEDOUT || errno == EINTR)
+				continue;
+			return (-1);
+		}
+		if ((size_t)n < sizeof(*hdr))
+			continue;
+		hdr = (ng_hci_event_pkt_t *)buf;
+		if (hdr->type != NG_HCI_EVENT_PKT)
+			continue;
+
+		if (hdr->event == NG_HCI_EVENT_COMMAND_STATUS) {
+			ng_hci_command_status_ep *ep =
+			    (ng_hci_command_status_ep *)(hdr + 1);
+			if (ep->status != 0) {
+				bthfpd_log(0,
+				    "HCI cmd %#x status=%#x\n",
+				    le16toh(ep->opcode), ep->status);
+				*out_status = ep->status;
+				return (-1);
+			}
+		} else if (hdr->event == NG_HCI_EVENT_DISCON_COMPL) {
+			ng_hci_discon_compl_ep *ep =
+			    (ng_hci_discon_compl_ep *)(hdr + 1);
+			if (le16toh(ep->con_handle) == handle)
+				return (-1);
+		} else if (hdr->event == want_evt &&
+		    want_evt == NG_HCI_EVENT_AUTH_COMPL) {
+			ng_hci_auth_compl_ep *ep =
+			    (ng_hci_auth_compl_ep *)(hdr + 1);
+			if (le16toh(ep->con_handle) == handle) {
+				*out_status = ep->status;
+				return (0);
+			}
+		} else if (hdr->event == want_evt &&
+		    want_evt == NG_HCI_EVENT_ENCRYPTION_CHANGE) {
+			ng_hci_encryption_change_ep *ep =
+			    (ng_hci_encryption_change_ep *)(hdr + 1);
+			if (le16toh(ep->con_handle) == handle) {
+				*out_status = ep->status;
+				if (out_enc != NULL)
+					*out_enc = ep->encryption_enable;
+				return (0);
+			}
+		}
+	}
+	return (-1);
+}
+
+static int
+ensure_acl_encrypted(struct bthfpd_state *st)
+{
+	struct bt_devfilter flt;
+	struct ng_btsocket_hci_raw_con_list cl;
+	ng_hci_node_con_ep cons[16];
+	struct sockaddr_l2cap l2sa;
+	ng_hci_node_con_ep found;
+	int hfd, hold_fd, have_con = 0;
+
+	hfd = bt_devopen(st->cfg.hci_node);
+	if (hfd < 0)
+		return (-1);
+
+	ensure_ssp_enabled(hfd);
+
+	hold_fd = socket(PF_BLUETOOTH, SOCK_SEQPACKET | SOCK_NONBLOCK,
+	    BLUETOOTH_PROTO_L2CAP);
+	if (hold_fd < 0) {
+		bt_devclose(hfd);
+		return (-1);
+	}
+
+	memset(&l2sa, 0, sizeof(l2sa));
+	l2sa.l2cap_len = sizeof(l2sa);
+	l2sa.l2cap_family = AF_BLUETOOTH;
+	memcpy(&l2sa.l2cap_bdaddr, &st->cfg.remote_bdaddr,
+	    sizeof(l2sa.l2cap_bdaddr));
+	l2sa.l2cap_psm = htole16(NG_L2CAP_PSM_SDP);
+	if (connect(hold_fd, (struct sockaddr *)&l2sa, sizeof(l2sa)) < 0 &&
+	    errno != EINPROGRESS) {
+		close(hold_fd);
+		bt_devclose(hfd);
+		return (-1);
+	}
+
+	memset(&found, 0, sizeof(found));
+	for (int i = 0; i < 60 && st->running; i++) {
+		memset(&cl, 0, sizeof(cl));
+		cl.num_connections = 16;
+		cl.connections = cons;
+		if (ioctl(hfd, SIOC_HCI_RAW_NODE_GET_CON_LIST, &cl) == 0) {
+			for (uint32_t j = 0; j < cl.num_connections; j++) {
+				if (cons[j].link_type == NG_HCI_LINK_ACL &&
+				    cons[j].state == NG_HCI_CON_OPEN &&
+				    memcmp(&cons[j].bdaddr,
+				    &st->cfg.remote_bdaddr,
+				    sizeof(cons[j].bdaddr)) == 0) {
+					found = cons[j];
+					have_con = 1;
+					break;
+				}
+			}
+		}
+		if (have_con)
+			break;
+		usleep(100000);
+	}
+
+	if (!have_con) {
+		bthfpd_log(1, "ACL connection not open for security setup\n");
+		close(hold_fd);
+		bt_devclose(hfd);
+		return (-1);
+	}
+
+	if (found.encryption_mode == NG_HCI_ENCRYPTION_MODE_NONE) {
+		ng_hci_auth_req_cp acp;
+		ng_hci_set_con_encryption_cp ecp;
+		uint8_t status = 0, enc = 0;
+
+		memset(&flt, 0, sizeof(flt));
+		bt_devfilter_pkt_set(&flt, NG_HCI_EVENT_PKT);
+		bt_devfilter_evt_set(&flt, NG_HCI_EVENT_COMMAND_STATUS);
+		bt_devfilter_evt_set(&flt, NG_HCI_EVENT_AUTH_COMPL);
+		bt_devfilter_evt_set(&flt, NG_HCI_EVENT_ENCRYPTION_CHANGE);
+		bt_devfilter_evt_set(&flt, NG_HCI_EVENT_DISCON_COMPL);
+		if (bt_devfilter(hfd, &flt, NULL) < 0) {
+			close(hold_fd);
+			bt_devclose(hfd);
+			return (-1);
+		}
+
+		acp.con_handle = htole16(found.con_handle);
+		if (bt_devsend(hfd, NG_HCI_OPCODE(NG_HCI_OGF_LINK_CONTROL,
+		    NG_HCI_OCF_AUTH_REQ), &acp, sizeof(acp)) < 0 ||
+		    wait_hci_event(hfd, NG_HCI_EVENT_AUTH_COMPL,
+		    found.con_handle, &status, NULL) < 0 || status != 0) {
+			bthfpd_log(0,
+			    "ACL Authentication_Requested failed: status=%#x\n",
+			    status);
+			close(hold_fd);
+			bt_devclose(hfd);
+			return (-1);
+		}
+
+		ecp.con_handle = htole16(found.con_handle);
+		ecp.encryption_enable = 1;
+		if (bt_devsend(hfd, NG_HCI_OPCODE(NG_HCI_OGF_LINK_CONTROL,
+		    NG_HCI_OCF_SET_CON_ENCRYPTION), &ecp, sizeof(ecp)) < 0 ||
+		    wait_hci_event(hfd, NG_HCI_EVENT_ENCRYPTION_CHANGE,
+		    found.con_handle, &status, &enc) < 0 ||
+		    status != 0 || enc == 0) {
+			bthfpd_log(0,
+			    "ACL Set_Connection_Encryption failed: status=%#x enc=%u\n",
+			    status, enc);
+			close(hold_fd);
+			bt_devclose(hfd);
+			return (-1);
+		}
+		bthfpd_log(0, "ACL authenticated and encrypted (handle=%#x)\n",
+		    found.con_handle);
+	}
+
+	bt_devclose(hfd);
+	return (hold_fd);
+}
+
+static int
+connect_rfcomm(const bdaddr_t *local, const bdaddr_t *remote, uint8_t chan)
+{
+	struct sockaddr_rfcomm sa;
+	int fd;
+
+	fd = socket(PF_BLUETOOTH, SOCK_STREAM, BLUETOOTH_PROTO_RFCOMM);
+	if (fd < 0)
+		return (-1);
+
+	memset(&sa, 0, sizeof(sa));
+	sa.rfcomm_len = sizeof(sa);
+	sa.rfcomm_family = AF_BLUETOOTH;
+	memcpy(&sa.rfcomm_bdaddr, local, sizeof(sa.rfcomm_bdaddr));
+	if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+		close(fd);
+		return (-1);
+	}
+
+	memset(&sa, 0, sizeof(sa));
+	sa.rfcomm_len = sizeof(sa);
+	sa.rfcomm_family = AF_BLUETOOTH;
+	memcpy(&sa.rfcomm_bdaddr, remote, sizeof(sa.rfcomm_bdaddr));
+	sa.rfcomm_channel = chan;
+
+	if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+		close(fd);
+		return (-1);
+	}
+	return (fd);
+}
+
+static void
+send_vol_sync(int rfd, int vgs, int vgm)
+{
+	char vbuf[32];
+	int vlen;
+
+	vlen = bthfpd_at_format_vgs(vbuf, sizeof(vbuf), vgs);
+	if (vlen > 0) {
+		bthfpd_log(1, "TX AT: +VGS: %d\n", vgs);
+		write_all(rfd, vbuf, (size_t)vlen);
+	}
+	vlen = bthfpd_at_format_vgm(vbuf, sizeof(vbuf), vgm);
+	if (vlen > 0) {
+		bthfpd_log(1, "TX AT: +VGM: %d\n", vgm);
+		write_all(rfd, vbuf, (size_t)vlen);
+	}
+}
+
+static void
+run_rfcomm_session(struct bthfpd_state *st, int rfd)
+{
+	char linebuf[512];
+	size_t linelen = 0;
+	bool sent_initial_vol = false;
+	bool boosted_low_vgs = false;
+
+	st->rfcomm_fd = rfd;
+	while (st->running) {
+		struct pollfd pfd;
+		char ch;
+		ssize_t n;
+		int r;
+
+		pfd.fd = rfd;
+		pfd.events = POLLIN;
+		pfd.revents = 0;
+		r = poll(&pfd, 1, 500);
+		if (r < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		if (r == 0)
+			continue;
+		if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)
+			break;
+
+		n = read(rfd, &ch, 1);
+		if (n <= 0)
+			break;
+
+		if (ch == '\r' || ch == '\n') {
+			struct bthfpd_at_reply rep;
+
+			if (linelen == 0)
+				continue;
+			linebuf[linelen] = '\0';
+			bthfpd_log(1, "RX AT: %s\n", linebuf);
+
+			pthread_mutex_lock(&st->lock);
+			bthfpd_at_process_line(st, linebuf, &rep);
+			pthread_mutex_unlock(&st->lock);
+
+			if (rep.len > 0) {
+				bthfpd_log(1, "TX AT: %s", rep.buf);
+				if (write_all(rfd, rep.buf, rep.len) < 0)
+					break;
+			}
+			if (rep.request_bcs) {
+				char bcs[32];
+				int blen = bthfpd_at_format_bcs(bcs, sizeof(bcs),
+				    rep.bcs_codec);
+				if (blen > 0) {
+					bthfpd_log(0, "TX AT: +BCS: %d\n",
+					    rep.bcs_codec);
+					write_all(rfd, bcs, (size_t)blen);
+				}
+			}
+			if (rep.bcs_accepted || rep.start_sco_direct) {
+				pthread_mutex_lock(&st->lock);
+				st->sco_want = true;
+				pthread_cond_broadcast(&st->sco_cv);
+				pthread_mutex_unlock(&st->lock);
+			}
+			if (st->slc_ready) {
+				if (!sent_initial_vol) {
+					sent_initial_vol = true;
+					send_vol_sync(rfd, 13, 15);
+				} else if (!boosted_low_vgs &&
+				    strncmp(linebuf, "AT+VGS=", 7) == 0 &&
+				    st->ag_vgs < 10) {
+					boosted_low_vgs = true;
+					send_vol_sync(rfd, 13, 15);
+				}
+				pthread_mutex_lock(&st->lock);
+				pthread_cond_broadcast(&st->sco_cv);
+				pthread_mutex_unlock(&st->lock);
+			}
+			linelen = 0;
+		} else if (linelen + 1 < sizeof(linebuf)) {
+			linebuf[linelen++] = ch;
+		}
+	}
+
+	pthread_mutex_lock(&st->lock);
+	st->rfcomm_fd = -1;
+	st->slc_ready = false;
+	st->bcs_confirmed = 0;
+	pthread_cond_broadcast(&st->sco_cv);
+	pthread_mutex_unlock(&st->lock);
+}
+
+static void
+usage(void)
+{
+
+	fprintf(stderr,
+	    "usage: bthfpd -d bdaddr [-u hci_node] [-b ubt_node] "
+	    "[-p auto|hfp|hsp]\n"
+	    "              [-c auto|msbc|cvsd] [-n dsp_name] [-k] [-f] [-v]\n");
+	exit(1);
+}
+
+int
+main(int argc, char **argv)
+{
+	pthread_t sco_tid;
+	int ch, has_addr = 0;
+
+	memset(&g_state, 0, sizeof(g_state));
+	g_state.rfcomm_fd = -1;
+	g_state.sco_fd = -1;
+	g_state.running = 1;
+	strlcpy(g_state.cfg.hci_node, "ubt0hci", sizeof(g_state.cfg.hci_node));
+	strlcpy(g_state.cfg.ubt_node, "ubt0", sizeof(g_state.cfg.ubt_node));
+	strlcpy(g_state.cfg.dsp_name, "dsp.bthfp",
+	    sizeof(g_state.cfg.dsp_name));
+	g_state.cfg.profile_mode = BTHFPD_PROFILE_AUTO;
+	g_state.cfg.codec_pref = BTHFPD_CODEC_AUTO;
+
+	while ((ch = getopt(argc, argv, "d:u:b:p:c:n:kfv")) != -1) {
+		switch (ch) {
+		case 'd':
+			if (!bt_aton(optarg, &g_state.cfg.remote_bdaddr))
+				errx(1, "invalid bdaddr: %s", optarg);
+			has_addr = 1;
+			break;
+		case 'u':
+			strlcpy(g_state.cfg.hci_node, optarg,
+			    sizeof(g_state.cfg.hci_node));
+			break;
+		case 'b':
+			strlcpy(g_state.cfg.ubt_node, optarg,
+			    sizeof(g_state.cfg.ubt_node));
+			break;
+		case 'p':
+			if (strcmp(optarg, "auto") == 0)
+				g_state.cfg.profile_mode = BTHFPD_PROFILE_AUTO;
+			else if (strcmp(optarg, "hfp") == 0)
+				g_state.cfg.profile_mode = BTHFPD_PROFILE_HFP;
+			else if (strcmp(optarg, "hsp") == 0)
+				g_state.cfg.profile_mode = BTHFPD_PROFILE_HSP;
+			else
+				usage();
+			break;
+		case 'c':
+			if (strcmp(optarg, "auto") == 0)
+				g_state.cfg.codec_pref = BTHFPD_CODEC_AUTO;
+			else if (strcmp(optarg, "msbc") == 0)
+				g_state.cfg.codec_pref = BTHFPD_CODEC_MSBC;
+			else if (strcmp(optarg, "cvsd") == 0)
+				g_state.cfg.codec_pref = BTHFPD_CODEC_CVSD;
+			else
+				usage();
+			break;
+		case 'n':
+			strlcpy(g_state.cfg.dsp_name, optarg,
+			    sizeof(g_state.cfg.dsp_name));
+			break;
+		case 'k':
+			g_state.cfg.keep_open = true;
+			g_state.sco_want = true;
+			break;
+		case 'f':
+			g_state.cfg.foreground = true;
+			break;
+		case 'v':
+			g_state.cfg.verbose = true;
+			break;
+		default:
+			usage();
+		}
+	}
+	if (!has_addr)
+		usage();
+
+	if (bt_devaddr(g_state.cfg.hci_node, &g_state.local_bdaddr) < 0)
+		err(1, "bt_devaddr(%s)", g_state.cfg.hci_node);
+
+	pthread_mutex_init(&g_state.lock, NULL);
+	pthread_cond_init(&g_state.sco_cv, NULL);
+	pthread_mutex_init(&g_state.audio_mtx, NULL);
+
+	if (!g_state.cfg.foreground) {
+		if (daemon(0, 0) < 0)
+			err(1, "daemon");
+	}
+
+	signal(SIGINT, on_signal);
+	signal(SIGTERM, on_signal);
+	signal(SIGPIPE, SIG_IGN);
+
+	if (bthfpd_audio_init(&g_state) < 0)
+		return (1);
+
+	if (pthread_create(&sco_tid, NULL, sco_thread_fn, &g_state) != 0)
+		err(1, "pthread_create(sco)");
+
+	while (g_state.running) {
+		uint8_t hfp_ch = 0, hsp_ch = 0, target_ch = 0;
+		int profile = BTHFPD_PROFILE_HFP;
+		int rfd;
+
+		if (bthfpd_sdp_discover(&g_state.local_bdaddr,
+		    &g_state.cfg.remote_bdaddr, &hfp_ch, &hsp_ch) < 0) {
+			bthfpd_log(1, "SDP discovery failed, retrying...\n");
+			sleep(2);
+			continue;
+		}
+
+		bthfpd_log(0, "SDP discovered: HFP ch=%u, HSP ch=%u\n",
+		    hfp_ch, hsp_ch);
+
+		if (g_state.cfg.profile_mode == BTHFPD_PROFILE_HSP) {
+			if (hsp_ch != 0) {
+				profile = BTHFPD_PROFILE_HSP;
+				target_ch = hsp_ch;
+			} else if (hfp_ch != 0) {
+				bthfpd_log(0,
+				    "HSP (0x1108) not advertised; falling back to HFP ch=%u in 8 kHz CVSD headset mode\n",
+				    hfp_ch);
+				profile = BTHFPD_PROFILE_HFP;
+				target_ch = hfp_ch;
+				g_state.cfg.codec_pref = BTHFPD_CODEC_CVSD;
+			}
+		} else if (g_state.cfg.profile_mode == BTHFPD_PROFILE_HFP) {
+			profile = BTHFPD_PROFILE_HFP;
+			target_ch = hfp_ch;
+		} else if (hfp_ch != 0) {
+			profile = BTHFPD_PROFILE_HFP;
+			target_ch = hfp_ch;
+		} else {
+			profile = BTHFPD_PROFILE_HSP;
+			target_ch = hsp_ch;
+		}
+
+		if (target_ch == 0) {
+			bthfpd_log(0, "requested profile not found in SDP\n");
+			sleep(2);
+			continue;
+		}
+
+		pthread_mutex_lock(&g_state.lock);
+		bthfpd_at_init(&g_state, profile);
+		pthread_mutex_unlock(&g_state.lock);
+
+		int hold_fd = ensure_acl_encrypted(&g_state);
+		if (hold_fd < 0) {
+			bthfpd_log(1, "ACL encryption setup failed, retrying...\n");
+			sleep(2);
+			continue;
+		}
+
+		rfd = connect_rfcomm(&g_state.local_bdaddr,
+		    &g_state.cfg.remote_bdaddr, target_ch);
+		close(hold_fd);
+		if (rfd < 0) {
+			bthfpd_log(1, "RFCOMM connect(ch=%u) failed: %s\n",
+			    target_ch, strerror(errno));
+			sleep(2);
+			continue;
+		}
+
+		bthfpd_log(0, "RFCOMM connected (%s ch=%u)\n",
+		    (profile == BTHFPD_PROFILE_HFP) ? "HFP" : "HSP",
+		    target_ch);
+		if (profile == BTHFPD_PROFILE_HSP) {
+			pthread_mutex_lock(&g_state.lock);
+			pthread_cond_broadcast(&g_state.sco_cv);
+			pthread_mutex_unlock(&g_state.lock);
+		}
+
+		run_rfcomm_session(&g_state, rfd);
+		close(rfd);
+		bthfpd_log(0, "RFCOMM disconnected\n");
+		sleep(1);
+	}
+
+	pthread_mutex_lock(&g_state.lock);
+	pthread_cond_broadcast(&g_state.sco_cv);
+	pthread_mutex_unlock(&g_state.lock);
+
+	pthread_join(sco_tid, NULL);
+	bthfpd_audio_shutdown(&g_state);
+	pthread_mutex_destroy(&g_state.audio_mtx);
+	pthread_cond_destroy(&g_state.sco_cv);
+	pthread_mutex_destroy(&g_state.lock);
+	return (0);
+}

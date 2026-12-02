@@ -1,0 +1,5 @@
+Out-of-tree FreeBSD 15.x Netgraph Bluetooth kernel modules (ng_hci.ko,
+ng_btsocket.ko, ng_ubt_hfp.ko) adding eSCO synchronous connections, SCO TX
+flow-control and duplicate-record fixes, runtime USB isochronous altsetting
+switching, and a userspace HFP 1.7 (mSBC 16 kHz / CVSD 8 kHz) and HSP 1.2
+OSS/cuse audio bridge daemon (bthfpd) plus SSP pairing utility (btssp-pair).

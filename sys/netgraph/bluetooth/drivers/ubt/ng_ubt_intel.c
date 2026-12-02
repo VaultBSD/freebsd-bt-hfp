@@ -56,9 +56,9 @@
 #include <netgraph/bluetooth/include/ng_hci.h>
 #include <netgraph/bluetooth/include/ng_ubt.h>
 #include <netgraph/bluetooth/drivers/ubt/ng_ubt_var.h>
+#include "ng_ubt_intel_tlv.h"
 
 #define	UBT_INTEL_HCICMD_TIMEOUT	2000	/* ms */
-#define	UBT_INTEL_TLV_IMAGE_TYPE	0x1c
 
 enum {
 	UBT_INTEL_DEVICE_7260,
@@ -140,7 +140,6 @@ exit:
 static uint8_t
 ubt_intel_get_img_type(struct usb_device *udev)
 {
-#define	UBT_INTEL_MAX_EVT_SIZE		256
 	static struct ubt_hci_cmd cmd = {
 	    .opcode = htole16(NG_HCI_OPCODE(NG_HCI_OGF_VENDOR, 0x05)),
 	    .length = 1,
@@ -148,8 +147,7 @@ ubt_intel_get_img_type(struct usb_device *udev)
 	};
 	struct ubt_hci_event_command_compl *evt;
 	usb_error_t error;
-	uint8_t status, datalen, type, len, img_type = 0;
-	uint8_t *data;
+	uint8_t img_type = 0;
 
 	evt = malloc(UBT_INTEL_MAX_EVT_SIZE, M_TEMP, M_ZERO | M_WAITOK);
 	evt->header.event = NG_HCI_EVENT_COMMAND_COMPL;
@@ -160,26 +158,9 @@ ubt_intel_get_img_type(struct usb_device *udev)
 	if (error != USB_ERR_NORMAL_COMPLETION)
 		goto exit;
 
-	datalen = evt->header.length - UBT_HCI_EVENT_COMPL_HEAD_SIZE;
-	data = evt->data;
-	status = *data++;
-	if (status != 0)
-		goto exit;
-	datalen--;
-
-	while (datalen >= 2) {
-		type = *data++;
-		len = *data++;
-		datalen -= 2;
-		if (datalen < len)
-			break;
-		if (type == UBT_INTEL_TLV_IMAGE_TYPE && len == 1) {
-			img_type = *data;
-			break;
-		}
-		datalen -= len;
-		data += len;
-	}
+	img_type = ubt_intel_parse_img_type_tlv(evt->header.length,
+	    UBT_INTEL_MAX_EVT_SIZE, UBT_HCI_EVENT_COMPL_HEAD_SIZE,
+	    sizeof(struct ubt_hci_evhdr), evt->data);
 exit:
 	free(evt, M_TEMP);
 	return (img_type);

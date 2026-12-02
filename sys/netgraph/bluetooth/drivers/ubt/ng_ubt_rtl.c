@@ -239,6 +239,8 @@ ubt_rtl_probe(device_t dev)
 	    NG_HCI_OPCODE(NG_HCI_OGF_INFO, NG_HCI_OCF_READ_LOCAL_VER),
 	    &ver, sizeof(ver)) != USB_ERR_NORMAL_COMPLETION)
 		return (ENXIO);
+	if (ver.status != 0)
+		return (ENXIO);
 
 	DPRINTFN(2, "hci_version    0x%02x\n", ver.hci_version);
 	DPRINTFN(2, "hci_revision   0x%04x\n", le16toh(ver.hci_revision));

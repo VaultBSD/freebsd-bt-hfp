@@ -1,0 +1,221 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-host-tests:
+    name: Lint, ASan/UBSan Tests & Fuzz
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install lint and compiler tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm shellcheck
+
+      - name: ShellCheck scripts
+        run: |
+          shellcheck tests/check.sh
+          shellcheck -s sh patches/0002-rc.d-bluetooth-sco-hook.patch || true
+
+      - name: Run host ASan/UBSan unit tests
+        run: sh tests/check.sh
+
+      - name: Run libFuzzer AT/mSBC harness (short CI run)
+        run: |
+          mkdir -p .test
+          clang -std=c11 -O1 -g -Wall -Wextra -Werror \
+            -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer \
+            -Itests/mock_inc -Iusr.sbin/bthfpd -D_DEFAULT_SOURCE \
+            tests/fuzz_at_msbc.c usr.sbin/bthfpd/at.c usr.sbin/bthfpd/msbc.c \
+            -lm -o .test/fuzz_at_msbc
+          ./.test/fuzz_at_msbc -max_total_time=15 -print_final_stats=1
+
+      - name: Validate FreeBSD port & patch files
+        run: |
+          test -f ports/audio/freebsd-bt-hfp-kmod/Makefile
+          test -f ports/audio/freebsd-bt-hfp-kmod/distinfo
+          test -f ports/audio/freebsd-bt-hfp-kmod/pkg-descr
+          test -f ports/audio/freebsd-bt-hfp-kmod/files/pkg-message.in
+          test -f ports/audio/freebsd-bt-hfp-kmod/files/bthfpd.in
+          test -f patches/0001-netgraph-bluetooth-esco.patch
+          test -f patches/0002-rc.d-bluetooth-sco-hook.patch
+
+  freebsd-build-and-port:
+    name: FreeBSD 15.1 / 15.2 / stable/15, KASAN/KMSAN & Port QA
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run FreeBSD 15.1 VM checks
+        id: vm
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.1"
+          usesh: true
+          mem: 4096
+          cpu: 4
+          prepare: |
+            pkg install -y git portlint
+            if [ ! -f /usr/src/sys/conf/kmod.mk ]; then
+              rm -rf /usr/src
+              git clone --depth=1 --filter=blob:none --sparse \
+                --branch releng/15.1 https://git.FreeBSD.org/src.git /usr/src
+              git -C /usr/src sparse-checkout set --no-cone \
+                /sys /share/mk /Makefile /Makefile.inc1
+            fi
+            rm -rf /tmp/src-15.2
+            git clone --depth=1 --filter=blob:none --sparse \
+              --branch releng/15.2 https://git.FreeBSD.org/src.git /tmp/src-15.2
+            git -C /tmp/src-15.2 sparse-checkout set --no-cone \
+              /sys /share/mk
+            rm -rf /tmp/src-stable15
+            git clone --depth=1 --filter=blob:none --sparse \
+              --branch stable/15 https://git.FreeBSD.org/src.git /tmp/src-stable15
+            git -C /tmp/src-stable15 sparse-checkout set --no-cone \
+              /sys /share/mk
+            if [ ! -f /usr/ports/Mk/bsd.port.mk ]; then
+              rm -rf /usr/ports
+              git clone --depth=1 --filter=blob:none --sparse \
+                https://git.FreeBSD.org/ports.git /usr/ports
+              git -C /usr/ports sparse-checkout set --no-cone \
+                /Mk /Templates /Keywords /GIDs /UIDs /ports-mgmt/portlint
+            else
+              git -C /usr/ports sparse-checkout add /ports-mgmt/portlint
+            fi
+            sed '1s|^#!.*|#!/usr/local/bin/perl|' \
+              /usr/ports/ports-mgmt/portlint/src/portlint.pl > /usr/local/bin/portlint
+            chmod 0755 /usr/local/bin/portlint
+          run: |
+            set -eu
+            REPO_DIR=$(pwd)
+            git config --global --add safe.directory "$REPO_DIR"
+            git config --global --add safe.directory /usr/ports
+            uname -a
+
+            echo "=== 1. Run FreeBSD ASan/UBSan unit tests ==="
+            sh tests/check.sh
+
+            echo "=== 2. Build releng/15.1 modules & userspace ==="
+            make clean
+            make -j4 SYSDIR=/usr/src/sys
+
+            echo "=== 3. Build GENERIC-KASAN instrumented modules ==="
+            rm -rf /tmp/kern-kasan
+            mkdir -p /tmp/kern-kasan
+            (cd /usr/src/sys/amd64/conf && config -d /tmp/kern-kasan GENERIC-KASAN)
+            make -C sys/modules/ng_hci clean all -j4 SYSDIR=/usr/src/sys KERNBUILDDIR=/tmp/kern-kasan
+            make -C sys/modules/ng_btsocket clean all -j4 SYSDIR=/usr/src/sys KERNBUILDDIR=/tmp/kern-kasan
+            make -C sys/modules/ng_ubt_hfp clean all -j4 SYSDIR=/usr/src/sys KERNBUILDDIR=/tmp/kern-kasan
+            for mod in sys/modules/ng_hci/ng_hci.ko sys/modules/ng_btsocket/ng_btsocket.ko sys/modules/ng_ubt_hfp/ng_ubt_hfp.ko; do
+              nm -u "$mod" | grep -q "kasan_"
+            done
+
+            echo "=== 4. Build GENERIC-KMSAN instrumented modules ==="
+            rm -rf /tmp/kern-kmsan
+            mkdir -p /tmp/kern-kmsan
+            (cd /usr/src/sys/amd64/conf && config -d /tmp/kern-kmsan GENERIC-KMSAN)
+            make -C sys/modules/ng_hci clean all -j4 SYSDIR=/usr/src/sys KERNBUILDDIR=/tmp/kern-kmsan
+            make -C sys/modules/ng_btsocket clean all -j4 SYSDIR=/usr/src/sys KERNBUILDDIR=/tmp/kern-kmsan
+            make -C sys/modules/ng_ubt_hfp clean all -j4 SYSDIR=/usr/src/sys KERNBUILDDIR=/tmp/kern-kmsan
+            for mod in sys/modules/ng_hci/ng_hci.ko sys/modules/ng_btsocket/ng_btsocket.ko sys/modules/ng_ubt_hfp/ng_ubt_hfp.ko; do
+              nm -u "$mod" | grep -q "__msan_"
+            done
+
+            echo "=== 5. Build releng/15.2 compatibility check ==="
+            make -C sys/modules/ng_hci clean all -j4 -m /tmp/src-15.2/share/mk SYSDIR=/tmp/src-15.2/sys
+            make -C sys/modules/ng_btsocket clean all -j4 -m /tmp/src-15.2/share/mk SYSDIR=/tmp/src-15.2/sys
+            make -C sys/modules/ng_ubt_hfp clean all -j4 -m /tmp/src-15.2/share/mk SYSDIR=/tmp/src-15.2/sys
+
+            echo "=== 6. Build stable/15 compatibility check ==="
+            make -C sys/modules/ng_hci clean all -j4 -m /tmp/src-stable15/share/mk SYSDIR=/tmp/src-stable15/sys
+            make -C sys/modules/ng_btsocket clean all -j4 -m /tmp/src-stable15/share/mk SYSDIR=/tmp/src-stable15/sys
+            make -C sys/modules/ng_ubt_hfp clean all -j4 -m /tmp/src-stable15/share/mk SYSDIR=/tmp/src-stable15/sys
+
+            echo "=== 7. Rebuild releng/15.1 and run kldload/kldunload smoke test ==="
+            make clean
+            make -j4 SYSDIR=/usr/src/sys
+            DMESG_BEFORE=$(dmesg | wc -l | tr -d ' ')
+            i=1
+            while [ "$i" -le 3 ]; do
+              kldload ./sys/modules/ng_hci/ng_hci.ko
+              kldload ./sys/modules/ng_ubt_hfp/ng_ubt_hfp.ko
+              kldstat -v | grep -q "ng_hci"
+              kldstat -v | grep -q "ng_ubt"
+              kldunload ng_ubt
+              kldunload ng_hci
+              i=$((i + 1))
+            done
+            kldload ./sys/modules/ng_hci/ng_hci.ko
+            kldload ./sys/modules/ng_btsocket/ng_btsocket.ko
+            kldstat -v | grep -q "btsock_sco"
+            DMESG_AFTER=$(dmesg | wc -l | tr -d ' ')
+            NEW_LINES=$((DMESG_AFTER - DMESG_BEFORE))
+            if [ "$NEW_LINES" -gt 0 ]; then
+              if dmesg | tail -n "$NEW_LINES" | grep -iE "panic|fatal trap|page fault|use-after-free"; then
+                echo "Kernel error detected during smoke test" >&2
+                exit 1
+              fi
+            fi
+
+            echo "=== 8. Port lint, stage, check-plist, stage-qa & package (15.1) ==="
+            rm -rf /usr/ports/audio/freebsd-bt-hfp-kmod
+            mkdir -p /usr/ports/audio/freebsd-bt-hfp-kmod
+            cp -R ports/audio/freebsd-bt-hfp-kmod/* /usr/ports/audio/freebsd-bt-hfp-kmod/
+            git -C /usr/ports add --sparse audio/freebsd-bt-hfp-kmod
+            DEVELOPER=yes portlint -AC /usr/ports/audio/freebsd-bt-hfp-kmod
+
+            cd /usr/ports/audio/freebsd-bt-hfp-kmod
+            DISTFILE=$(make -V DISTFILES | cut -d: -f1)
+            WRKDIR_BASE=$(make -V WRKSRC:T)
+            mkdir -p /usr/ports/distfiles /usr/ports/packages
+            git -C "$REPO_DIR" archive --format=tar.gz \
+              --prefix="${WRKDIR_BASE}/" \
+              -o "/usr/ports/distfiles/${DISTFILE}" HEAD
+
+            make NO_CHECKSUM=yes DEVELOPER=yes clean stage check-plist stage-qa package
+            PKG_FILE=$(find /usr/ports/audio/freebsd-bt-hfp-kmod/work /usr/ports/packages -name "*.pkg" 2>/dev/null | head -n 1)
+            test -n "$PKG_FILE" && test -f "$PKG_FILE"
+            pkg info -F "$PKG_FILE"
+            pkg info -lF "$PKG_FILE"
+            for expected in \
+              /boot/modules/ng_hci.ko \
+              /boot/modules/ng_btsocket.ko \
+              /boot/modules/ng_ubt_hfp.ko \
+              /usr/local/sbin/bthfpd \
+              /usr/local/sbin/btssp-pair \
+              /usr/local/share/man/man8/bthfpd.8.gz \
+              /usr/local/etc/rc.d/bthfpd; do
+              pkg info -lF "$PKG_FILE" | grep -q "$expected"
+            done
+
+            pkg add -f "$PKG_FILE"
+            pkg delete -y freebsd-bt-hfp-kmod
+
+            mkdir -p "$REPO_DIR/ci-artifacts"
+            cp "$PKG_FILE" "$REPO_DIR/ci-artifacts/"
+            ls -la "$REPO_DIR/ci-artifacts/"
+
+            echo "=== 9. Port build & stage-qa against releng/15.2 (SRC_BASE=/tmp/src-15.2) ==="
+            make NO_CHECKSUM=yes DEVELOPER=yes SRC_BASE=/tmp/src-15.2 clean stage check-plist stage-qa
+
+      - name: Upload CI FreeBSD package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: freebsd-bt-hfp-kmod-ci-pkg
+          path: ci-artifacts/*.pkg
+          retention-days: 14
