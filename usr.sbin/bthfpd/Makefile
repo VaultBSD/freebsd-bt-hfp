@@ -5,7 +5,7 @@ MANDIR?=	/usr/local/share/man/man
 
 PROGS=		bthfpd btssp-pair
 
-SRCS.bthfpd=	main.c at.c sdp.c msbc.c audio_cuse.c
+SRCS.bthfpd=	main.c at.c sdp.c msbc.c dsp.c audio_cuse.c
 SRCS.btssp-pair= btssp-pair.c
 
 MAN.bthfpd=	bthfpd.8

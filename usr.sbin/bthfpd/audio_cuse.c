@@ -190,12 +190,24 @@ cuse_read_cb(struct cuse_dev *cdev, int fflags, void *user_ptr, int len)
 	}
 
 	for (i = 0; i < need_frames; i++) {
-		size_t idx = (i * got) / need_frames;
 		int16_t s;
 
-		if (idx >= got)
-			idx = got - 1;
-		s = mono_in[idx];
+		if ((size_t)cl->rate == (size_t)sco_rate || got <= 1) {
+			size_t idx = (i < got) ? i : (got - 1);
+
+			s = mono_in[idx];
+		} else {
+			double pos = ((double)i * (double)(got - 1)) /
+			    (double)((need_frames > 1) ?
+			    (need_frames - 1) : 1);
+			size_t idx0 = (size_t)pos;
+			size_t idx1 = (idx0 + 1 < got) ? (idx0 + 1) : idx0;
+			double frac = pos - (double)idx0;
+			double val = (double)mono_in[idx0] * (1.0 - frac) +
+			    (double)mono_in[idx1] * frac;
+
+			s = (int16_t)val;
+		}
 		if (cl->channels == 2) {
 			out[i * 2] = s;
 			out[i * 2 + 1] = s;
@@ -245,16 +257,35 @@ cuse_write_cb(struct cuse_dev *cdev, int fflags, const void *user_ptr, int len)
 		sco_frames = nitems(mono_out);
 
 	for (i = 0; i < sco_frames; i++) {
-		size_t src = (i * in_frames) / sco_frames;
 		int32_t s;
 
-		if (src >= in_frames)
-			src = in_frames - 1;
-		if (cl->channels == 2) {
-			s = ((int32_t)in[src * 2] +
-			    (int32_t)in[src * 2 + 1]) / 2;
+		if ((size_t)cl->rate == (size_t)sco_rate || in_frames <= 1) {
+			size_t src = (i < in_frames) ? i : (in_frames - 1);
+
+			if (cl->channels == 2)
+				s = ((int32_t)in[src * 2] +
+				    (int32_t)in[src * 2 + 1]) / 2;
+			else
+				s = in[src];
 		} else {
-			s = in[src];
+			double pos = ((double)i * (double)(in_frames - 1)) /
+			    (double)((sco_frames > 1) ? (sco_frames - 1) : 1);
+			size_t idx0 = (size_t)pos;
+			size_t idx1 = (idx0 + 1 < in_frames) ?
+			    (idx0 + 1) : idx0;
+			double frac = pos - (double)idx0;
+			double v0, v1;
+
+			if (cl->channels == 2) {
+				v0 = ((double)in[idx0 * 2] +
+				    (double)in[idx0 * 2 + 1]) * 0.5;
+				v1 = ((double)in[idx1 * 2] +
+				    (double)in[idx1 * 2 + 1]) * 0.5;
+			} else {
+				v0 = (double)in[idx0];
+				v1 = (double)in[idx1];
+			}
+			s = (int32_t)(v0 * (1.0 - frac) + v1 * frac);
 		}
 		mono_out[i] = (int16_t)s;
 	}

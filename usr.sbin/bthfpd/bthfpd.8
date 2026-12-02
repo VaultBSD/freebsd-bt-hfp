@@ -13,7 +13,7 @@
 .Op Fl p Cm auto | hfp | hsp
 .Op Fl c Cm auto | msbc | cvsd
 .Op Fl n Ar dsp_name
-.Op Fl kfv
+.Op Fl kfvN
 .Sh DESCRIPTION
 The
 .Nm
@@ -53,6 +53,8 @@ Keep the eSCO voice link open continuously instead of opening on demand.
 Stay in the foreground.
 .It Fl v
 Enable verbose AT and eSCO diagnostics.
+.It Fl N
+Disable the microphone receive high-pass filter and noise expander DSP.
 .El
 .Sh SEE ALSO
 .Xr cuse 3 ,

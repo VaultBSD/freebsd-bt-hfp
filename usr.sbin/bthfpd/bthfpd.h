@@ -18,6 +18,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "dsp.h"
 #include "msbc.h"
 
 #define BTHFPD_PROFILE_AUTO	0
@@ -50,6 +51,7 @@ struct bthfpd_config {
 	bool		keep_open;
 	bool		foreground;
 	bool		verbose;
+	bool		no_dsp;
 };
 
 struct cuse_dev;
@@ -88,6 +90,7 @@ struct bthfpd_state {
 
 	struct msbc_enc		msbc_enc;
 	struct msbc_dec		msbc_dec;
+	struct bthfpd_dsp	rx_dsp;
 };
 
 void	bthfpd_log(int verbose_only, const char *fmt, ...) __printflike(2, 3);
