@@ -14,10 +14,12 @@ concurrency:
 jobs:
   lint-and-host-tests:
     name: Lint, ASan/UBSan Tests & Fuzz
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Install lint and compiler tools
         run: |
@@ -53,102 +55,189 @@ jobs:
           test -f patches/0002-rc.d-bluetooth-sco-hook.patch
 
   freebsd-build-and-port:
-    name: FreeBSD 15.1 / 15.2 / stable/15, KASAN/KMSAN & Port QA
-    runs-on: ubuntu-latest
+    name: FreeBSD (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: releng/15.1
+            slug: releng-15.1
+            src_branch: releng/15.1
+            base_abi: FreeBSD:15:amd64
+            base_repo: ""
+            base_fingerprints: ""
+            expect_version_re: "^15\\.1-"
+            expect_abi: "FreeBSD:15:amd64"
+            pkg_glob: "freebsd-bt-hfp-kmod-*.1501000*.pkg"
+            run_sanitizers: "true"
+          - target: releng/15.2
+            slug: releng-15.2
+            src_branch: releng/15.2
+            base_abi: FreeBSD:15:amd64
+            base_repo: base_release_2
+            base_fingerprints: /usr/share/keys/pkgbase-15
+            expect_version_re: "^15\\.2-(BETA|RC|RELEASE)"
+            expect_abi: "FreeBSD:15:amd64"
+            pkg_glob: "freebsd-bt-hfp-kmod-*.1502000*.pkg"
+            run_sanitizers: "false"
+          - target: stable/15
+            slug: stable-15
+            src_branch: stable/15
+            base_abi: FreeBSD:15:amd64
+            base_repo: base_latest
+            base_fingerprints: /usr/share/keys/pkg
+            expect_version_re: "^15\\.[0-9]+-STABLE"
+            expect_abi: "FreeBSD:15:amd64"
+            pkg_glob: "freebsd-bt-hfp-kmod-*.150[0-9]5[0-9][0-9]*.pkg"
+            run_sanitizers: "false"
+          - target: current/16
+            slug: current-16
+            src_branch: main
+            base_abi: FreeBSD:16:amd64
+            base_repo: base_latest
+            base_fingerprints: /usr/share/keys/pkg
+            expect_version_re: "^16\\.[0-9]+-CURRENT"
+            expect_abi: "FreeBSD:16:amd64"
+            pkg_glob: "freebsd-bt-hfp-kmod-*.1600[0-9][0-9][0-9]*.pkg"
+            run_sanitizers: "false"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Run FreeBSD 15.1 VM checks
-        id: vm
-        uses: vmactions/freebsd-vm@v1
+      - name: Run FreeBSD VM build, sanitizers & port QA (${{ matrix.target }})
+        uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
+          MATRIX_SLUG: ${{ matrix.slug }}
+          SRC_BRANCH: ${{ matrix.src_branch }}
+          BASE_ABI: ${{ matrix.base_abi }}
+          BASE_REPO: ${{ matrix.base_repo }}
+          BASE_FINGERPRINTS: ${{ matrix.base_fingerprints }}
+          EXPECT_VERSION_RE: ${{ matrix.expect_version_re }}
+          EXPECT_ABI: ${{ matrix.expect_abi }}
+          PKG_GLOB: ${{ matrix.pkg_glob }}
+          RUN_SANITIZERS: ${{ matrix.run_sanitizers }}
         with:
           release: "15.1"
-          usesh: true
           mem: 4096
           cpu: 4
+          sync: rsync
+          copyback: true
+          cache-after-prepare: true
+          cache-after-prepare-key-suffix: bt-hfp-${{ matrix.slug }}-v1
+          envs: MATRIX_TARGET MATRIX_SLUG SRC_BRANCH BASE_ABI BASE_REPO BASE_FINGERPRINTS EXPECT_VERSION_RE EXPECT_ABI PKG_GLOB RUN_SANITIZERS
           prepare: |
-            pkg install -y git portlint
-            if [ ! -f /usr/src/sys/conf/kmod.mk ]; then
-              rm -rf /usr/src
-              git clone --depth=1 --filter=blob:none --sparse \
-                --branch releng/15.1 https://git.FreeBSD.org/src.git /usr/src
-              git -C /usr/src sparse-checkout set --no-cone \
-                /sys /share/mk /Makefile /Makefile.inc1
-            fi
-            rm -rf /tmp/src-15.2
-            git clone --depth=1 --filter=blob:none --sparse \
-              --branch releng/15.2 https://git.FreeBSD.org/src.git /tmp/src-15.2
-            git -C /tmp/src-15.2 sparse-checkout set --no-cone \
-              /sys /share/mk
-            rm -rf /tmp/src-stable15
-            git clone --depth=1 --filter=blob:none --sparse \
-              --branch stable/15 https://git.FreeBSD.org/src.git /tmp/src-stable15
-            git -C /tmp/src-stable15 sparse-checkout set --no-cone \
-              /sys /share/mk
-            if [ ! -f /usr/ports/Mk/bsd.port.mk ]; then
+            set -eu
+            export ASSUME_ALWAYS_YES=yes
+            export IGNORE_OSVERSION=yes
+            BASE_ABI="${{ matrix.base_abi }}"
+            BASE_REPO="${{ matrix.base_repo }}"
+            BASE_FINGERPRINTS="${{ matrix.base_fingerprints }}"
+            SRC_BRANCH="${{ matrix.src_branch }}"
+
+            pkg update -q
+            pkg install -y pkg git-lite perl5
+
+            if [ ! -f /usr/ports/Mk/bsd.port.mk ] || git -C /usr/ports sparse-checkout list >/dev/null 2>&1; then
               rm -rf /usr/ports
               git clone --depth=1 --filter=blob:none --sparse \
                 https://git.FreeBSD.org/ports.git /usr/ports
               git -C /usr/ports sparse-checkout set --no-cone \
                 /Mk /Templates /Keywords /GIDs /UIDs /ports-mgmt/portlint
-            else
-              git -C /usr/ports sparse-checkout add /ports-mgmt/portlint
             fi
             sed '1s|^#!.*|#!/usr/local/bin/perl|' \
               /usr/ports/ports-mgmt/portlint/src/portlint.pl > /usr/local/bin/portlint
             chmod 0755 /usr/local/bin/portlint
+
+            if [ -n "$BASE_REPO" ]; then
+              mkdir -p /usr/local/etc/pkg/repos
+              cat > /usr/local/etc/pkg/repos/FreeBSD-base.conf <<EOF
+            FreeBSD-base: {
+              url: "pkg+https://pkg.freebsd.org/${BASE_ABI}/${BASE_REPO}",
+              mirror_type: "srv",
+              signature_type: "fingerprints",
+              fingerprints: "${BASE_FINGERPRINTS}",
+              enabled: yes
+            }
+            EOF
+              rm -rf /var/db/pkg/repos/FreeBSD-base* /var/db/pkg/repo-FreeBSD-base*
+              pkg -o ABI="${BASE_ABI}" update -f -r FreeBSD-base
+              if pkg info -e FreeBSD-runtime >/dev/null 2>&1; then
+                pkg -o ABI="${BASE_ABI}" upgrade -f -r FreeBSD-base -y
+                pkg -o ABI="${BASE_ABI}" install -r FreeBSD-base -y FreeBSD-src-sys
+              else
+                pkg -o ABI="${BASE_ABI}" install -r FreeBSD-base -y FreeBSD-kernel-generic FreeBSD-set-base FreeBSD-set-devel FreeBSD-src-sys
+              fi
+              rm -f /usr/local/etc/pkg/repos/FreeBSD-base.conf
+              rm -rf /var/db/pkg/repos/FreeBSD-base* /var/db/pkg/repo-FreeBSD-base*
+            fi
+
+            if [ ! -f /usr/src/sys/conf/kmod.mk ]; then
+              rm -rf /usr/src
+              git clone --depth=1 --filter=blob:none --sparse \
+                --branch "${SRC_BRANCH}" https://git.FreeBSD.org/src.git /usr/src
+              git -C /usr/src sparse-checkout set --no-cone \
+                /sys /share/mk /Makefile /Makefile.inc1
+            fi
+
+            pkg clean -a -y
           run: |
             set -eu
+            export IGNORE_OSVERSION=yes
             REPO_DIR=$(pwd)
             git config --global --add safe.directory "$REPO_DIR"
             git config --global --add safe.directory /usr/ports
+
+            echo "=== Host kernel & toolchain (${MATRIX_TARGET}) ==="
+            freebsd-version -kru
             uname -a
+            cc --version
+
+            HOST_VER=$(freebsd-version -u)
+            echo "$HOST_VER" | grep -Eq "${EXPECT_VERSION_RE}" || {
+              echo "ERROR: expected '${EXPECT_VERSION_RE}', got '$HOST_VER'" >&2
+              exit 1
+            }
 
             echo "=== 1. Run FreeBSD ASan/UBSan unit tests ==="
             sh tests/check.sh
 
-            echo "=== 2. Build releng/15.1 modules & userspace ==="
+            echo "=== 2. Build ${MATRIX_TARGET} modules & userspace ==="
             make clean
             make -j4 SYSDIR=/usr/src/sys
 
-            echo "=== 3. Build GENERIC-KASAN instrumented modules ==="
-            rm -rf /tmp/kern-kasan
-            mkdir -p /tmp/kern-kasan
-            (cd /usr/src/sys/amd64/conf && config -d /tmp/kern-kasan GENERIC-KASAN)
-            make -C sys/modules/ng_hci clean all -j4 SYSDIR=/usr/src/sys KERNBUILDDIR=/tmp/kern-kasan
-            make -C sys/modules/ng_btsocket clean all -j4 SYSDIR=/usr/src/sys KERNBUILDDIR=/tmp/kern-kasan
-            make -C sys/modules/ng_ubt_hfp clean all -j4 SYSDIR=/usr/src/sys KERNBUILDDIR=/tmp/kern-kasan
-            for mod in sys/modules/ng_hci/ng_hci.ko sys/modules/ng_btsocket/ng_btsocket.ko sys/modules/ng_ubt_hfp/ng_ubt_hfp.ko; do
-              nm -u "$mod" | grep -q "kasan_"
-            done
+            if [ "$RUN_SANITIZERS" = "true" ]; then
+              echo "=== 3a. Build GENERIC-KASAN instrumented modules ==="
+              rm -rf /tmp/kern-kasan
+              mkdir -p /tmp/kern-kasan
+              (cd /usr/src/sys/amd64/conf && config -d /tmp/kern-kasan GENERIC-KASAN)
+              make -C sys/modules/ng_hci clean all -j4 SYSDIR=/usr/src/sys KERNBUILDDIR=/tmp/kern-kasan
+              make -C sys/modules/ng_btsocket clean all -j4 SYSDIR=/usr/src/sys KERNBUILDDIR=/tmp/kern-kasan
+              make -C sys/modules/ng_ubt_hfp clean all -j4 SYSDIR=/usr/src/sys KERNBUILDDIR=/tmp/kern-kasan
+              for mod in sys/modules/ng_hci/ng_hci.ko sys/modules/ng_btsocket/ng_btsocket.ko sys/modules/ng_ubt_hfp/ng_ubt_hfp.ko; do
+                nm -u "$mod" | grep -q "kasan_"
+              done
 
-            echo "=== 4. Build GENERIC-KMSAN instrumented modules ==="
-            rm -rf /tmp/kern-kmsan
-            mkdir -p /tmp/kern-kmsan
-            (cd /usr/src/sys/amd64/conf && config -d /tmp/kern-kmsan GENERIC-KMSAN)
-            make -C sys/modules/ng_hci clean all -j4 SYSDIR=/usr/src/sys KERNBUILDDIR=/tmp/kern-kmsan
-            make -C sys/modules/ng_btsocket clean all -j4 SYSDIR=/usr/src/sys KERNBUILDDIR=/tmp/kern-kmsan
-            make -C sys/modules/ng_ubt_hfp clean all -j4 SYSDIR=/usr/src/sys KERNBUILDDIR=/tmp/kern-kmsan
-            for mod in sys/modules/ng_hci/ng_hci.ko sys/modules/ng_btsocket/ng_btsocket.ko sys/modules/ng_ubt_hfp/ng_ubt_hfp.ko; do
-              nm -u "$mod" | grep -q "__msan_"
-            done
+              echo "=== 3b. Build GENERIC-KMSAN instrumented modules ==="
+              rm -rf /tmp/kern-kmsan
+              mkdir -p /tmp/kern-kmsan
+              (cd /usr/src/sys/amd64/conf && config -d /tmp/kern-kmsan GENERIC-KMSAN)
+              make -C sys/modules/ng_hci clean all -j4 SYSDIR=/usr/src/sys KERNBUILDDIR=/tmp/kern-kmsan
+              make -C sys/modules/ng_btsocket clean all -j4 SYSDIR=/usr/src/sys KERNBUILDDIR=/tmp/kern-kmsan
+              make -C sys/modules/ng_ubt_hfp clean all -j4 SYSDIR=/usr/src/sys KERNBUILDDIR=/tmp/kern-kmsan
+              for mod in sys/modules/ng_hci/ng_hci.ko sys/modules/ng_btsocket/ng_btsocket.ko sys/modules/ng_ubt_hfp/ng_ubt_hfp.ko; do
+                nm -u "$mod" | grep -q "__msan_"
+              done
 
-            echo "=== 5. Build releng/15.2 compatibility check ==="
-            make -C sys/modules/ng_hci clean all -j4 -m /tmp/src-15.2/share/mk SYSDIR=/tmp/src-15.2/sys
-            make -C sys/modules/ng_btsocket clean all -j4 -m /tmp/src-15.2/share/mk SYSDIR=/tmp/src-15.2/sys
-            make -C sys/modules/ng_ubt_hfp clean all -j4 -m /tmp/src-15.2/share/mk SYSDIR=/tmp/src-15.2/sys
+              make clean
+              make -j4 SYSDIR=/usr/src/sys
+            fi
 
-            echo "=== 6. Build stable/15 compatibility check ==="
-            make -C sys/modules/ng_hci clean all -j4 -m /tmp/src-stable15/share/mk SYSDIR=/tmp/src-stable15/sys
-            make -C sys/modules/ng_btsocket clean all -j4 -m /tmp/src-stable15/share/mk SYSDIR=/tmp/src-stable15/sys
-            make -C sys/modules/ng_ubt_hfp clean all -j4 -m /tmp/src-stable15/share/mk SYSDIR=/tmp/src-stable15/sys
-
-            echo "=== 7. Rebuild releng/15.1 and run kldload/kldunload smoke test ==="
-            make clean
-            make -j4 SYSDIR=/usr/src/sys
+            echo "=== 4. Run 3x kldload/kldunload smoke test ==="
             DMESG_BEFORE=$(dmesg | wc -l | tr -d ' ')
             i=1
             while [ "$i" -le 3 ]; do
@@ -172,7 +261,7 @@ jobs:
               fi
             fi
 
-            echo "=== 8. Port lint, stage, check-plist, stage-qa & package (15.1) ==="
+            echo "=== 5. Port lint, stage, check-plist, stage-qa & package (${MATRIX_TARGET}) ==="
             rm -rf /usr/ports/audio/freebsd-bt-hfp-kmod
             mkdir -p /usr/ports/audio/freebsd-bt-hfp-kmod
             cp -R ports/audio/freebsd-bt-hfp-kmod/* /usr/ports/audio/freebsd-bt-hfp-kmod/
@@ -187,9 +276,21 @@ jobs:
               --prefix="${WRKDIR_BASE}/" \
               -o "/usr/ports/distfiles/${DISTFILE}" HEAD
 
-            make NO_CHECKSUM=yes DEVELOPER=yes clean stage check-plist stage-qa package
+            make NO_CHECKSUM=yes DEVELOPER=yes SRC_BASE=/usr/src clean stage check-plist stage-qa package
             PKG_FILE=$(find /usr/ports/audio/freebsd-bt-hfp-kmod/work /usr/ports/packages -name "*.pkg" 2>/dev/null | head -n 1)
             test -n "$PKG_FILE" && test -f "$PKG_FILE"
+            PKG_BASENAME=$(basename "$PKG_FILE")
+            case "$PKG_BASENAME" in
+              ${PKG_GLOB}) ;;
+              *)
+                echo "ERROR: package filename '${PKG_BASENAME}' does not match '${PKG_GLOB}'" >&2
+                exit 1
+                ;;
+            esac
+
+            tar -xOf "$PKG_FILE" +COMPACT_MANIFEST | grep -q "\"name\":\"freebsd-bt-hfp-kmod\""
+            tar -xOf "$PKG_FILE" +COMPACT_MANIFEST | grep -q "\"abi\":\"${EXPECT_ABI}\""
+
             pkg info -F "$PKG_FILE"
             pkg info -lF "$PKG_FILE"
             for expected in \
@@ -203,19 +304,17 @@ jobs:
               pkg info -lF "$PKG_FILE" | grep -q "$expected"
             done
 
-            pkg add -f "$PKG_FILE"
-            pkg delete -y freebsd-bt-hfp-kmod
+            pkg -o ABI="${EXPECT_ABI}" add -f "$PKG_FILE"
+            pkg -o ABI="${EXPECT_ABI}" delete -y freebsd-bt-hfp-kmod
 
+            rm -rf "$REPO_DIR/ci-artifacts"
             mkdir -p "$REPO_DIR/ci-artifacts"
             cp "$PKG_FILE" "$REPO_DIR/ci-artifacts/"
             ls -la "$REPO_DIR/ci-artifacts/"
 
-            echo "=== 9. Port build & stage-qa against releng/15.2 (SRC_BASE=/tmp/src-15.2) ==="
-            make NO_CHECKSUM=yes DEVELOPER=yes SRC_BASE=/tmp/src-15.2 clean stage check-plist stage-qa
-
       - name: Upload CI FreeBSD package artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: freebsd-bt-hfp-kmod-ci-pkg
+          name: freebsd-bt-hfp-kmod-ci-${{ matrix.slug }}
           path: ci-artifacts/*.pkg
           retention-days: 14
