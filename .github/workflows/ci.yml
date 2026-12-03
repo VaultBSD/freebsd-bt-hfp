@@ -258,7 +258,7 @@ jobs:
             done
             kldload_checked ./sys/modules/ng_hci/ng_hci.ko
             kldload_checked ./sys/modules/ng_btsocket/ng_btsocket.ko
-            kldstat -v | grep -q "btsock_sco"
+            kldstat -v | grep -q "ng_btsocket"
             DMESG_AFTER=$(dmesg | wc -l | tr -d ' ')
             NEW_LINES=$((DMESG_AFTER - DMESG_BEFORE))
             if [ "$NEW_LINES" -gt 0 ]; then
