@@ -1,6 +1,6 @@
 PORTNAME=	freebsd-bt-hfp-kmod
 DISTVERSIONPREFIX=	v
-DISTVERSION=	0.1.0
+DISTVERSION=	0.0.2
 CATEGORIES=	audio comms
 
 MAINTAINER=	skynet.vasyl@gmail.com
