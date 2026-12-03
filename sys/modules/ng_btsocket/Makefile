@@ -17,4 +17,5 @@ SRCS=		ng_btsocket.c \
 
 EXPORT_SYMS=	YES
 
+.include "../Makefile.inc"
 .include <bsd.kmod.mk>

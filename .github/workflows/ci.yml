@@ -238,19 +238,26 @@ jobs:
             fi
 
             echo "=== 4. Run 3x kldload/kldunload smoke test ==="
+            kldload_checked() {
+              if ! kldload "$1"; then
+                echo "kldload failed for $1; recent dmesg:" >&2
+                dmesg | tail -n 30 >&2
+                exit 1
+              fi
+            }
             DMESG_BEFORE=$(dmesg | wc -l | tr -d ' ')
             i=1
             while [ "$i" -le 3 ]; do
-              kldload ./sys/modules/ng_hci/ng_hci.ko
-              kldload ./sys/modules/ng_ubt_hfp/ng_ubt_hfp.ko
+              kldload_checked ./sys/modules/ng_hci/ng_hci.ko
+              kldload_checked ./sys/modules/ng_ubt_hfp/ng_ubt_hfp.ko
               kldstat -v | grep -q "ng_hci"
               kldstat -v | grep -q "ng_ubt"
-              kldunload ng_ubt
+              kldunload ng_ubt_hfp
               kldunload ng_hci
               i=$((i + 1))
             done
-            kldload ./sys/modules/ng_hci/ng_hci.ko
-            kldload ./sys/modules/ng_btsocket/ng_btsocket.ko
+            kldload_checked ./sys/modules/ng_hci/ng_hci.ko
+            kldload_checked ./sys/modules/ng_btsocket/ng_btsocket.ko
             kldstat -v | grep -q "btsock_sco"
             DMESG_AFTER=$(dmesg | wc -l | tr -d ' ')
             NEW_LINES=$((DMESG_AFTER - DMESG_BEFORE))

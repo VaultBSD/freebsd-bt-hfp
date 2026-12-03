@@ -12,4 +12,5 @@ KMOD=		ng_hci
 SRCS=		ng_hci_main.c ng_hci_cmds.c ng_hci_evnt.c \
 		ng_hci_ulpi.c ng_hci_misc.c
 
+.include "../Makefile.inc"
 .include <bsd.kmod.mk>
