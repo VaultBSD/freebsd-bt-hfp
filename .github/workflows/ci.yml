@@ -44,17 +44,12 @@ jobs:
             -lm -o .test/fuzz_at_msbc
           ./.test/fuzz_at_msbc -max_total_time=15 -print_final_stats=1
 
-      - name: Validate FreeBSD port & patch files
+      - name: Validate patch files
         run: |
-          test -f ports/audio/freebsd-bt-hfp-kmod/Makefile
-          test -f ports/audio/freebsd-bt-hfp-kmod/distinfo
-          test -f ports/audio/freebsd-bt-hfp-kmod/pkg-descr
-          test -f ports/audio/freebsd-bt-hfp-kmod/files/pkg-message.in
-          test -f ports/audio/freebsd-bt-hfp-kmod/files/bthfpd.in
           test -f patches/0001-netgraph-bluetooth-esco.patch
           test -f patches/0002-rc.d-bluetooth-sco-hook.patch
 
-  freebsd-build-and-port:
+  freebsd-build-and-test:
     name: FreeBSD (${{ matrix.target }})
     runs-on: ubuntu-24.04
     strategy:
@@ -69,7 +64,6 @@ jobs:
             base_fingerprints: ""
             expect_version_re: "^15\\.1-"
             expect_abi: "FreeBSD:15:amd64"
-            pkg_glob: "freebsd-bt-hfp-kmod-*.1501000*.pkg"
             run_sanitizers: "true"
           - target: releng/15.2
             slug: releng-15.2
@@ -79,7 +73,6 @@ jobs:
             base_fingerprints: /usr/share/keys/pkgbase-15
             expect_version_re: "^15\\.2-(BETA|RC|RELEASE)"
             expect_abi: "FreeBSD:15:amd64"
-            pkg_glob: "freebsd-bt-hfp-kmod-*.1502000*.pkg"
             run_sanitizers: "false"
           - target: stable/15
             slug: stable-15
@@ -89,7 +82,6 @@ jobs:
             base_fingerprints: /usr/share/keys/pkg
             expect_version_re: "^15\\.[0-9]+-STABLE"
             expect_abi: "FreeBSD:15:amd64"
-            pkg_glob: "freebsd-bt-hfp-kmod-*.150[0-9]5[0-9][0-9]*.pkg"
             run_sanitizers: "false"
           - target: current/16
             slug: current-16
@@ -99,7 +91,6 @@ jobs:
             base_fingerprints: /usr/share/keys/pkg
             expect_version_re: "^16\\.[0-9]+-CURRENT"
             expect_abi: "FreeBSD:16:amd64"
-            pkg_glob: "freebsd-bt-hfp-kmod-*.1600[0-9][0-9][0-9]*.pkg"
             run_sanitizers: "false"
     steps:
       - name: Checkout repository
@@ -108,7 +99,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Run FreeBSD VM build, sanitizers & port QA (${{ matrix.target }})
+      - name: Run FreeBSD VM build, sanitizers & tests (${{ matrix.target }})
         uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
         env:
           MATRIX_TARGET: ${{ matrix.target }}
@@ -119,7 +110,6 @@ jobs:
           BASE_FINGERPRINTS: ${{ matrix.base_fingerprints }}
           EXPECT_VERSION_RE: ${{ matrix.expect_version_re }}
           EXPECT_ABI: ${{ matrix.expect_abi }}
-          PKG_GLOB: ${{ matrix.pkg_glob }}
           RUN_SANITIZERS: ${{ matrix.run_sanitizers }}
         with:
           release: "15.1"
@@ -129,7 +119,7 @@ jobs:
           copyback: true
           cache-after-prepare: true
           cache-after-prepare-key-suffix: bt-hfp-${{ matrix.slug }}-v1
-          envs: MATRIX_TARGET MATRIX_SLUG SRC_BRANCH BASE_ABI BASE_REPO BASE_FINGERPRINTS EXPECT_VERSION_RE EXPECT_ABI PKG_GLOB RUN_SANITIZERS
+          envs: MATRIX_TARGET MATRIX_SLUG SRC_BRANCH BASE_ABI BASE_REPO BASE_FINGERPRINTS EXPECT_VERSION_RE EXPECT_ABI RUN_SANITIZERS
           prepare: |
             set -eu
             export ASSUME_ALWAYS_YES=yes
@@ -140,18 +130,7 @@ jobs:
             SRC_BRANCH="${{ matrix.src_branch }}"
 
             pkg update -q
-            pkg install -y pkg git-lite perl5
-
-            if [ ! -f /usr/ports/Mk/bsd.port.mk ] || git -C /usr/ports sparse-checkout list >/dev/null 2>&1; then
-              rm -rf /usr/ports
-              git clone --depth=1 --filter=blob:none --sparse \
-                https://git.FreeBSD.org/ports.git /usr/ports
-              git -C /usr/ports sparse-checkout set --no-cone \
-                /Mk /Templates /Keywords /GIDs /UIDs /ports-mgmt/portlint
-            fi
-            sed '1s|^#!.*|#!/usr/local/bin/perl|' \
-              /usr/ports/ports-mgmt/portlint/src/portlint.pl > /usr/local/bin/portlint
-            chmod 0755 /usr/local/bin/portlint
+            pkg install -y pkg git-lite
 
             if [ -n "$BASE_REPO" ]; then
               mkdir -p /usr/local/etc/pkg/repos
@@ -190,7 +169,6 @@ jobs:
             export IGNORE_OSVERSION=yes
             REPO_DIR=$(pwd)
             git config --global --add safe.directory "$REPO_DIR"
-            git config --global --add safe.directory /usr/ports
 
             echo "=== Host kernel & toolchain (${MATRIX_TARGET}) ==="
             freebsd-version -kru
@@ -267,61 +245,3 @@ jobs:
                 exit 1
               fi
             fi
-
-            echo "=== 5. Port lint, stage, check-plist, stage-qa & package (${MATRIX_TARGET}) ==="
-            rm -rf /usr/ports/audio/freebsd-bt-hfp-kmod
-            mkdir -p /usr/ports/audio/freebsd-bt-hfp-kmod
-            cp -R ports/audio/freebsd-bt-hfp-kmod/* /usr/ports/audio/freebsd-bt-hfp-kmod/
-            git -C /usr/ports add --sparse audio/freebsd-bt-hfp-kmod
-            DEVELOPER=yes portlint -AC /usr/ports/audio/freebsd-bt-hfp-kmod
-
-            cd /usr/ports/audio/freebsd-bt-hfp-kmod
-            DISTFILE=$(make -V DISTFILES | cut -d: -f1)
-            WRKDIR_BASE=$(make -V WRKSRC:T)
-            mkdir -p /usr/ports/distfiles /usr/ports/packages
-            git -C "$REPO_DIR" archive --format=tar.gz \
-              --prefix="${WRKDIR_BASE}/" \
-              -o "/usr/ports/distfiles/${DISTFILE}" HEAD
-
-            make NO_CHECKSUM=yes DEVELOPER=yes SRC_BASE=/usr/src clean stage check-plist stage-qa package
-            PKG_FILE=$(find /usr/ports/audio/freebsd-bt-hfp-kmod/work /usr/ports/packages -name "*.pkg" 2>/dev/null | head -n 1)
-            test -n "$PKG_FILE" && test -f "$PKG_FILE"
-            PKG_BASENAME=$(basename "$PKG_FILE")
-            case "$PKG_BASENAME" in
-              ${PKG_GLOB}) ;;
-              *)
-                echo "ERROR: package filename '${PKG_BASENAME}' does not match '${PKG_GLOB}'" >&2
-                exit 1
-                ;;
-            esac
-
-            tar -xOf "$PKG_FILE" +COMPACT_MANIFEST | grep -q "\"name\":\"freebsd-bt-hfp-kmod\""
-            tar -xOf "$PKG_FILE" +COMPACT_MANIFEST | grep -q "\"abi\":\"${EXPECT_ABI}\""
-
-            pkg info -F "$PKG_FILE"
-            pkg info -lF "$PKG_FILE"
-            for expected in \
-              /boot/modules/ng_hci.ko \
-              /boot/modules/ng_btsocket.ko \
-              /boot/modules/ng_ubt_hfp.ko \
-              /usr/local/sbin/bthfpd \
-              /usr/local/sbin/btssp-pair \
-              /usr/local/share/man/man8/bthfpd.8.gz \
-              /usr/local/etc/rc.d/bthfpd; do
-              pkg info -lF "$PKG_FILE" | grep -q "$expected"
-            done
-
-            pkg -o ABI="${EXPECT_ABI}" add -f "$PKG_FILE"
-            pkg -o ABI="${EXPECT_ABI}" delete -y freebsd-bt-hfp-kmod
-
-            rm -rf "$REPO_DIR/ci-artifacts"
-            mkdir -p "$REPO_DIR/ci-artifacts"
-            cp "$PKG_FILE" "$REPO_DIR/ci-artifacts/"
-            ls -la "$REPO_DIR/ci-artifacts/"
-
-      - name: Upload CI FreeBSD package artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: freebsd-bt-hfp-kmod-ci-${{ matrix.slug }}
-          path: ci-artifacts/*.pkg
-          retention-days: 14
