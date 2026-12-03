@@ -26,7 +26,7 @@ Out-of-tree FreeBSD 15.x/16.x Netgraph Bluetooth kernel modules (`ng_hci.ko`, `n
 - `sys/modules/` — Out-of-tree KLD builds (`ng_hci`, `ng_btsocket`, `ng_ubt_hfp`)
 - `usr.sbin/bthfpd/` — `bthfpd` (HFP/HSP + mSBC + Voice DSP + `cuse(3)` `/dev/dsp.bthfp`), `btssp-pair`, `bthfpd.8`
 - `patches/` — Upstream diffs against stock FreeBSD (`0001-netgraph-bluetooth-esco.patch`, `0002-rc.d-bluetooth-sco-hook.patch`)
-- `ports/audio/freebsd-bt-hfp-kmod/` — FreeBSD port with `rc.d/bthfpd`
+- FreeBSD port: moved to the VaultBSD/ports tree (`audio/freebsd-bt-hfp-kmod`), built with poudriere and published to the VaultBSD pkg repository (https://ports.vaultbsd.org/README.md)
 - `tests/` — Host ASan/UBSan unit tests (`check.sh`) and libFuzzer AT/mSBC harness
 - `docs/TUTORIAL.md` — In-depth debugging & architecture walkthrough
 

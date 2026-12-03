@@ -66,7 +66,7 @@ Stock `ng_ubt` hardcoded USB Interface 1 to altsetting `5` (`49`-byte packets) a
 
 ### 5. `/etc/rc.d/bluetooth` Never Plumbed the `sco` Hook
 Stock `/etc/rc.d/bluetooth` connected `${dev}hci:raw` and `${dev}l2cap:ctl`, leaving `${dev}hci:sco` unconnected.
-- **Fix**: Added `ngctl connect ${dev}hci: btsock_sco: sco ${dev}sco` in [`patches/0002-rc.d-bluetooth-sco-hook.patch`](../patches/0002-rc.d-bluetooth-sco-hook.patch) (and also ensured it in [`bthfpd.in`](../ports/audio/freebsd-bt-hfp-kmod/files/bthfpd.in) `prestart`).
+- **Fix**: Added `ngctl connect ${dev}hci: btsock_sco: sco ${dev}sco` in [`patches/0002-rc.d-bluetooth-sco-hook.patch`](../patches/0002-rc.d-bluetooth-sco-hook.patch) (and also ensured it in the port's `bthfpd.in` rc script `prestart` (in VaultBSD/ports)).
 
 ### 6. Intel AX200 SSP/SC Rejection (`0x0c Command Disallowed`)
 With FreeBSD's `/etc/rc.d/bluetooth` enabling Page Scan (`Scan_Enable = 0x2`), Intel AX200 firmware rejects `Write_Simple_Pairing_Mode(1)` (`0x0c56`) and `Write_Secure_Connections_Host_Support(1)` (`0x0c7a`) with status `0x0c` (`Command Disallowed`).
@@ -111,12 +111,7 @@ make -C sys/modules/ng_ubt_hfp SYSDIR=/usr/src/sys KERNBUILDDIR=/usr/obj/usr/src
 ```
 Then install into per-kernel directories (`/boot/modules/bt-hfp`, `/boot/modules/bt-hfp-kasan`, `/boot/modules/bt-hfp-kmsan`) and run `sudo kldxref` on each directory.
 
-Or build the FreeBSD port directly:
-```sh
-cd ports/audio/freebsd-bt-hfp-kmod
-DEVELOPER=yes portlint -AC
-make NO_CHECKSUM=yes DEVELOPER=yes stage check-plist stage-qa package
-```
+The FreeBSD port (`audio/freebsd-bt-hfp-kmod`) now lives in the VaultBSD/ports tree, is built with poudriere and published to the VaultBSD pkg repository (https://ports.vaultbsd.org/README.md). Build from source with the `make` commands above.
 
 ### 2. Kernel Selection & Bluetooth Setup in `/etc/rc.conf`
 Block stock `ng_ubt` so `devmatch` does not load the unpatched USB Bluetooth module, and select the matching module directory by `kern.ident`:
@@ -188,7 +183,7 @@ sudo pkill -USR2 -x bthfpd
 sudo pkill -USR1 -x bthfpd
 ```
 
-Use `-N` to disable the 100 Hz HPF + downward expander DSP if you want raw unprocessed microphone PCM. See `bthfpd(8)` or `service bthfpd` via [`ports/audio/freebsd-bt-hfp-kmod/files/bthfpd.in`](../ports/audio/freebsd-bt-hfp-kmod/files/bthfpd.in) for daemonized boot operation.
+Use `-N` to disable the 100 Hz HPF + downward expander DSP if you want raw unprocessed microphone PCM. See `bthfpd(8)` or `service bthfpd` via the port's `bthfpd.in` rc script (in VaultBSD/ports) for daemonized boot operation.
 
 ---
 
@@ -199,7 +194,6 @@ Use `-N` to disable the 100 Hz HPF + downward expander DSP if you want raw unpro
 | `clangd --check` (LLVM 19) | Patched kernel & userspace C sources | `0 errors` on all checked files |
 | `sh tests/check.sh` (ASan + UBSan) | `test_msbc`, `test_dsp`, `test_at`, `test_sco_reassembly` | All `PASS` (`mSBC SNR: 62.44 dB`, `DSP noise ratio=0.101`) |
 | `libFuzzer` (`fuzz_at_msbc.c`) | AT parser + mSBC decoder fuzzing | `271,868` runs in `4s`, `0` findings |
-| `portlint -AC` & `stage-qa` | `ports/audio/freebsd-bt-hfp-kmod` | `looks fine.`, `No pkg-plist issues found`, built `freebsd-bt-hfp-kmod-0.1.0.1501000.pkg` (`101K`) |
 | Live HW (`GENERIC`) | AirPods Pro 2 mSBC 16 kHz + `SIGUSR2` CVSD 8 kHz + mic record/playback | `TX=80000`/`RX=80000` (16 kHz), `TX=40000`/`RX=40000` (8 kHz), `RFCOMM_CONNECT_COUNT=1`, `timed_out=0`, `0` overflows, user verified clear mic & speaker audio |
 | Live HW (`GENERIC-KASAN`) | KASAN + WITNESS instrumented `.ko` + mSBC + `SIGUSR2` CVSD | `TX=80000`/`RX=80000`, `TX=40000`/`RX=40000`, `RFCOMM_CONNECT_COUNT=1`, `timed_out=0`, clean `dmesg` |
 | Live HW (`GENERIC-KMSAN`) | KMSAN + WITNESS instrumented `.ko` + mSBC -> `SIGUSR2` CVSD -> `SIGUSR1` mSBC | `TX=80000`/`RX=80000` -> `40000`/`40000` -> `80000`/`80000`, `RFCOMM_CONNECT_COUNT=1`, `timed_out=0`, clean `dmesg` |
