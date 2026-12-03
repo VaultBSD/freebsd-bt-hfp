@@ -342,6 +342,12 @@ jobs:
             git config --global --add safe.directory "$REPO_DIR"
             git config --global --add safe.directory /usr/ports
 
+            if [ -d /usr/src/.git ]; then
+              git config --global --add safe.directory /usr/src
+              git -C /usr/src fetch --depth=1 origin "${SRC_BRANCH}"
+              git -C /usr/src reset --hard FETCH_HEAD
+            fi
+
             HOST_VER=$(freebsd-version -u)
             echo "=== Building release package on ${MATRIX_TARGET} (${HOST_VER}) ==="
             echo "$HOST_VER" | grep -Eq "${EXPECT_VERSION_RE}" || {
@@ -358,6 +364,7 @@ jobs:
             cd /usr/ports/audio/freebsd-bt-hfp-kmod
             sed -i "" "s/^DISTVERSION=.*/DISTVERSION=	${RELEASE_VERSION}/" Makefile
             make makesum
+            rm -rf work
             DEVELOPER=yes portlint -AC /usr/ports/audio/freebsd-bt-hfp-kmod
             make DEVELOPER=yes SRC_BASE=/usr/src clean stage check-plist stage-qa package
 
