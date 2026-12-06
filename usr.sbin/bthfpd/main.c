@@ -62,6 +62,19 @@ on_codec_signal(int sig)
 	    HFP_CODEC_MSBC : HFP_CODEC_CVSD;
 }
 
+static void
+sleep_interruptible(struct bthfpd_state *st, int seconds)
+{
+	int i;
+
+	for (i = 0; i < seconds * 10 && st->running; i++) {
+		struct timespec req = { 0, 100000000L };
+
+		if (nanosleep(&req, NULL) < 0 && errno == EINTR)
+			break;
+	}
+}
+
 static int
 write_all(int fd, const void *buf, size_t len)
 {
@@ -206,6 +219,7 @@ pump_sco_tx_frame(struct bthfpd_state *st, int sco_fd, int codec,
 	uint8_t txbuf[96];
 	int16_t pcm_tx[MSBC_SAMPLES_PER_FRAME];
 	size_t got, i;
+	uint32_t free_after;
 
 	memset(pcm_tx, 0, sizeof(pcm_tx));
 	pthread_mutex_lock(&st->audio_mtx);
@@ -241,7 +255,11 @@ pump_sco_tx_frame(struct bthfpd_state *st, int sco_fd, int codec,
 			*last_sample = 0;
 		}
 	}
+	free_after = BTHFPD_PCM_RING_FRAMES - st->tx_ring.count;
 	pthread_mutex_unlock(&st->audio_mtx);
+
+	if (got > 0 || free_after >= 120U)
+		cuse_poll_wakeup();
 
 	if (got == tx_samples && tx_samples > 0)
 		*last_sample = pcm_tx[tx_samples - 1];
@@ -643,14 +661,39 @@ wait_hci_event(int hfd, uint8_t want_evt, uint16_t handle, uint8_t *out_status,
 }
 
 static int
-ensure_acl_encrypted(struct bthfpd_state *st)
+find_open_acl_con(int hfd, const bdaddr_t *remote, ng_hci_node_con_ep *out)
 {
-	struct bt_devfilter flt;
 	struct ng_btsocket_hci_raw_con_list cl;
 	ng_hci_node_con_ep cons[16];
+	uint32_t j;
+
+	memset(&cl, 0, sizeof(cl));
+	cl.num_connections = 16;
+	cl.connections = cons;
+	if (ioctl(hfd, SIOC_HCI_RAW_NODE_GET_CON_LIST, &cl) < 0)
+		return (0);
+
+	for (j = 0; j < cl.num_connections; j++) {
+		if (cons[j].link_type == NG_HCI_LINK_ACL &&
+		    cons[j].state == NG_HCI_CON_OPEN &&
+		    memcmp(&cons[j].bdaddr, remote, sizeof(cons[j].bdaddr)) == 0) {
+			*out = cons[j];
+			return (1);
+		}
+	}
+	return (0);
+}
+
+static int
+ensure_acl_encrypted(struct bthfpd_state *st, int *hold_fd_out)
+{
+	struct bt_devfilter flt;
 	struct sockaddr_l2cap l2sa;
 	ng_hci_node_con_ep found;
-	int hfd, hold_fd, have_con = 0;
+	int hfd, hold_fd = -1, have_con = 0;
+
+	if (hold_fd_out != NULL)
+		*hold_fd_out = -1;
 
 	hfd = bt_devopen(st->cfg.hci_node);
 	if (hfd < 0)
@@ -658,9 +701,27 @@ ensure_acl_encrypted(struct bthfpd_state *st)
 
 	ensure_ssp_enabled(hfd);
 
+	memset(&found, 0, sizeof(found));
+	have_con = find_open_acl_con(hfd, &st->cfg.remote_bdaddr, &found);
+	if (have_con && found.encryption_mode != NG_HCI_ENCRYPTION_MODE_NONE) {
+		bt_devclose(hfd);
+		return (0);
+	}
+
 	hold_fd = socket(PF_BLUETOOTH, SOCK_SEQPACKET | SOCK_NONBLOCK,
 	    BLUETOOTH_PROTO_L2CAP);
 	if (hold_fd < 0) {
+		bt_devclose(hfd);
+		return (-1);
+	}
+
+	memset(&l2sa, 0, sizeof(l2sa));
+	l2sa.l2cap_len = sizeof(l2sa);
+	l2sa.l2cap_family = AF_BLUETOOTH;
+	memcpy(&l2sa.l2cap_bdaddr, &st->local_bdaddr,
+	    sizeof(l2sa.l2cap_bdaddr));
+	if (bind(hold_fd, (struct sockaddr *)&l2sa, sizeof(l2sa)) < 0) {
+		close(hold_fd);
 		bt_devclose(hfd);
 		return (-1);
 	}
@@ -678,27 +739,14 @@ ensure_acl_encrypted(struct bthfpd_state *st)
 		return (-1);
 	}
 
-	memset(&found, 0, sizeof(found));
-	for (int i = 0; i < 60 && st->running; i++) {
-		memset(&cl, 0, sizeof(cl));
-		cl.num_connections = 16;
-		cl.connections = cons;
-		if (ioctl(hfd, SIOC_HCI_RAW_NODE_GET_CON_LIST, &cl) == 0) {
-			for (uint32_t j = 0; j < cl.num_connections; j++) {
-				if (cons[j].link_type == NG_HCI_LINK_ACL &&
-				    cons[j].state == NG_HCI_CON_OPEN &&
-				    memcmp(&cons[j].bdaddr,
-				    &st->cfg.remote_bdaddr,
-				    sizeof(cons[j].bdaddr)) == 0) {
-					found = cons[j];
-					have_con = 1;
-					break;
-				}
-			}
+	if (!have_con) {
+		for (int i = 0; i < 60 && st->running; i++) {
+			have_con = find_open_acl_con(hfd,
+			    &st->cfg.remote_bdaddr, &found);
+			if (have_con)
+				break;
+			usleep(100000);
 		}
-		if (have_con)
-			break;
-		usleep(100000);
 	}
 
 	if (!have_con) {
@@ -757,7 +805,11 @@ ensure_acl_encrypted(struct bthfpd_state *st)
 	}
 
 	bt_devclose(hfd);
-	return (hold_fd);
+	if (hold_fd_out != NULL)
+		*hold_fd_out = hold_fd;
+	else
+		close(hold_fd);
+	return (0);
 }
 
 static int
@@ -1003,8 +1055,16 @@ main(int argc, char **argv)
 			err(1, "daemon");
 	}
 
-	signal(SIGINT, on_signal);
-	signal(SIGTERM, on_signal);
+	struct sigaction sa;
+
+	memset(&sa, 0, sizeof(sa));
+	sigemptyset(&sa.sa_mask);
+	sa.sa_handler = on_signal;
+	sa.sa_flags = 0;
+	if (sigaction(SIGINT, &sa, NULL) < 0)
+		err(1, "sigaction(SIGINT)");
+	if (sigaction(SIGTERM, &sa, NULL) < 0)
+		err(1, "sigaction(SIGTERM)");
 	signal(SIGUSR1, on_codec_signal);
 	signal(SIGUSR2, on_codec_signal);
 	signal(SIGPIPE, SIG_IGN);
@@ -1018,12 +1078,13 @@ main(int argc, char **argv)
 	while (g_state.running) {
 		uint8_t hfp_ch = 0, hsp_ch = 0, target_ch = 0;
 		int profile = BTHFPD_PROFILE_HFP;
+		int hold_fd = -1;
 		int rfd;
 
 		if (bthfpd_sdp_discover(&g_state.local_bdaddr,
 		    &g_state.cfg.remote_bdaddr, &hfp_ch, &hsp_ch) < 0) {
 			bthfpd_log(1, "SDP discovery failed, retrying...\n");
-			sleep(2);
+			sleep_interruptible(&g_state, 2);
 			continue;
 		}
 
@@ -1055,7 +1116,7 @@ main(int argc, char **argv)
 
 		if (target_ch == 0) {
 			bthfpd_log(0, "requested profile not found in SDP\n");
-			sleep(2);
+			sleep_interruptible(&g_state, 2);
 			continue;
 		}
 
@@ -1063,20 +1124,20 @@ main(int argc, char **argv)
 		bthfpd_at_init(&g_state, profile);
 		pthread_mutex_unlock(&g_state.lock);
 
-		int hold_fd = ensure_acl_encrypted(&g_state);
-		if (hold_fd < 0) {
+		if (ensure_acl_encrypted(&g_state, &hold_fd) < 0) {
 			bthfpd_log(1, "ACL encryption setup failed, retrying...\n");
-			sleep(2);
+			sleep_interruptible(&g_state, 2);
 			continue;
 		}
 
 		rfd = connect_rfcomm(&g_state.local_bdaddr,
 		    &g_state.cfg.remote_bdaddr, target_ch);
-		close(hold_fd);
+		if (hold_fd >= 0)
+			close(hold_fd);
 		if (rfd < 0) {
 			bthfpd_log(1, "RFCOMM connect(ch=%u) failed: %s\n",
 			    target_ch, strerror(errno));
-			sleep(2);
+			sleep_interruptible(&g_state, 2);
 			continue;
 		}
 
@@ -1092,7 +1153,8 @@ main(int argc, char **argv)
 		run_rfcomm_session(&g_state, rfd);
 		close(rfd);
 		bthfpd_log(0, "RFCOMM disconnected\n");
-		sleep(1);
+		if (g_state.running)
+			sleep_interruptible(&g_state, 1);
 	}
 
 	pthread_mutex_lock(&g_state.lock);

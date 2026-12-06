@@ -11,6 +11,7 @@
 #include <cuse.h>
 #include <errno.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -350,6 +351,7 @@ cuse_ioctl_cb(struct cuse_dev *cdev, int fflags __unused, unsigned long cmd,
 		st->tx_ring.head = st->tx_ring.tail = st->tx_ring.count = 0;
 		st->rx_ring.head = st->rx_ring.tail = st->rx_ring.count = 0;
 		pthread_mutex_unlock(&st->audio_mtx);
+		cuse_poll_wakeup();
 		break;
 
 	case SNDCTL_DSP_SYNC:
@@ -559,21 +561,47 @@ cuse_ioctl_cb(struct cuse_dev *cdev, int fflags __unused, unsigned long cmd,
 	return (err);
 }
 
+static size_t
+client_tx_frag_sco_frames(const struct bthfpd_client *cl, int sco_rate)
+{
+	size_t frame_bytes, frag_in_frames, sco_frames;
+
+	if (cl->channels <= 0 || cl->rate <= 0 || cl->frag_size <= 0)
+		return (120U);
+
+	frame_bytes = (size_t)cl->channels * sizeof(int16_t);
+	frag_in_frames = (size_t)cl->frag_size / frame_bytes;
+	if (frag_in_frames == 0U)
+		frag_in_frames = 1U;
+	if (frag_in_frames * (size_t)cl->channels > 4096U)
+		frag_in_frames = 4096U / (size_t)cl->channels;
+
+	sco_frames = (frag_in_frames * (size_t)sco_rate) / (size_t)cl->rate;
+	if (sco_frames < 120U)
+		sco_frames = 120U;
+	if (sco_frames > 2048U)
+		sco_frames = 2048U;
+	return (sco_frames);
+}
+
 static int
 cuse_poll_cb(struct cuse_dev *cdev, int fflags __unused, int events)
 {
 	struct bthfpd_client *cl = cuse_dev_get_per_file_handle(cdev);
 	struct bthfpd_state *st;
+	size_t min_tx;
 	int revents = CUSE_POLL_NONE;
 
 	if (cl == NULL)
 		return (CUSE_POLL_ERROR);
 
 	st = cl->st;
+	min_tx = client_tx_frag_sco_frames(cl, active_sco_rate(st));
 	pthread_mutex_lock(&st->audio_mtx);
 	if ((events & CUSE_POLL_READ) != 0 && st->rx_ring.count > 0)
 		revents |= CUSE_POLL_READ;
-	if ((events & CUSE_POLL_WRITE) != 0 && ring_free(&st->tx_ring) >= 120)
+	if ((events & CUSE_POLL_WRITE) != 0 &&
+	    ring_free(&st->tx_ring) >= min_tx)
 		revents |= CUSE_POLL_WRITE;
 	pthread_mutex_unlock(&st->audio_mtx);
 
@@ -637,12 +665,16 @@ bthfpd_audio_shutdown(struct bthfpd_state *st)
 {
 	int i;
 
+	st->running = 0;
+	cuse_poll_wakeup();
 	if (st->cdev != NULL) {
 		cuse_dev_destroy(st->cdev);
 		st->cdev = NULL;
 	}
+	cuse_uninit();
+	for (i = 0; i < cuse_workers_started; i++)
+		pthread_kill(cuse_workers[i], SIGTERM);
 	for (i = 0; i < cuse_workers_started; i++)
 		pthread_join(cuse_workers[i], NULL);
 	cuse_workers_started = 0;
-	cuse_uninit();
 }
