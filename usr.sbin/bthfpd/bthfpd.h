@@ -96,6 +96,10 @@ struct bthfpd_state {
 void	bthfpd_log(int verbose_only, const char *fmt, ...) __printflike(2, 3);
 
 /* sdp.c */
+struct sdp_attr;
+
+int	bthfpd_sdp_select_channel(const struct sdp_attr *values,
+	    uint32_t nvalues, uint16_t service_uuid);
 int	bthfpd_sdp_discover(const bdaddr_t *local, const bdaddr_t *remote,
 	    uint8_t *hfp_chan, uint8_t *hsp_chan);
 
