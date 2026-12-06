@@ -301,14 +301,13 @@ pump_sco_loop(struct bthfpd_state *st, int sco_fd, int codec,
 		tx_samples = MSBC_SAMPLES_PER_FRAME;
 		interval_ns = 7500000L;	/* 7.5 ms */
 	} else {
-		tx_bytes = info->tx_pkt_len;
-		if (tx_bytes < 16 || tx_bytes > sizeof(rxbuf))
-			tx_bytes = 48;
-		if (tx_bytes > 96)
-			tx_bytes = 96;
-		tx_bytes &= ~1U;
+		/*
+		 * USB ISOC alt=2 uses 3 * 17 - 3 = 48B CVSD payloads (3 ms) so
+		 * each SCO packet aligns with USB ISOC frame boundaries.
+		 */
+		tx_bytes = bthfpd_cvsd_tx_bytes(info->tx_pkt_len);
 		tx_samples = tx_bytes / sizeof(int16_t);
-		interval_ns = (long)(tx_samples * 1000000000L / 8000L);
+		interval_ns = bthfpd_cvsd_interval_ns(tx_bytes);
 	}
 
 	clock_gettime(CLOCK_MONOTONIC, &next_tx);

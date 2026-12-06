@@ -20,6 +20,7 @@
 
 #include "dsp.h"
 #include "msbc.h"
+#include "sco.h"
 
 #define BTHFPD_PROFILE_AUTO	0
 #define BTHFPD_PROFILE_HFP	1

@@ -18,6 +18,7 @@ fi
 "$CC" "$@" usr.sbin/bthfpd/msbc.c tests/test_msbc.c -lm -o .test/test_msbc
 "$CC" "$@" usr.sbin/bthfpd/dsp.c tests/test_dsp.c -lm -o .test/test_dsp
 "$CC" "$@" usr.sbin/bthfpd/at.c tests/test_at.c -o .test/test_at
+"$CC" "$@" usr.sbin/bthfpd/sco.c tests/test_sco.c -o .test/test_sco
 "$CC" "$@" tests/test_sco_reassembly.c -o .test/test_sco_reassembly
 # shellcheck disable=SC2086
 "$CC" "$@" usr.sbin/bthfpd/sdp.c tests/test_sdp.c $SDP_LIBS -o .test/test_sdp
@@ -25,6 +26,7 @@ fi
 ./.test/test_msbc
 ./.test/test_dsp
 ./.test/test_at
+./.test/test_sco
 ./.test/test_sco_reassembly
 ./.test/test_sdp
 
