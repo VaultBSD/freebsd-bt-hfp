@@ -17,6 +17,7 @@
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <time.h>
 
 #include "dsp.h"
 #include "msbc.h"
@@ -49,6 +50,7 @@ struct bthfpd_config {
 	char		dsp_name[64];
 	int		profile_mode;
 	int		codec_pref;
+	int		ctrl_fd;
 	bool		keep_open;
 	bool		foreground;
 	bool		verbose;
@@ -62,11 +64,20 @@ struct bthfpd_state {
 	bdaddr_t		local_bdaddr;
 	int			rfcomm_fd;
 	int			sco_fd;
+	int			ctrl_fd;
+	char			ctrl_buf[256];
+	size_t			ctrl_len;
 	struct cuse_dev		*cdev;
 
 	pthread_mutex_t		lock;
 	pthread_cond_t		sco_cv;
+	clockid_t		sco_cv_clock;
 	pthread_mutex_t		audio_mtx;
+	pthread_cond_t		audio_cv;
+	clockid_t		audio_cv_clock;
+	int			sco_wakeup_pipe[2];
+	int			rfcomm_wakeup_pipe[2];
+	int			ctrl_wakeup_pipe[2];
 
 	volatile sig_atomic_t	running;
 
@@ -76,6 +87,7 @@ struct bthfpd_state {
 	bool			codec_neg_enabled;
 	bool			hf_supports_msbc;
 	bool			slc_ready;
+	bool			paused;
 	bool			sco_active;
 	bool			sco_want;
 	int			open_clients;
@@ -95,6 +107,9 @@ struct bthfpd_state {
 };
 
 void	bthfpd_log(int verbose_only, const char *fmt, ...) __printflike(2, 3);
+void	bthfpd_wakeup_sco(struct bthfpd_state *st);
+void	bthfpd_wakeup_all(struct bthfpd_state *st);
+void	bthfpd_timespec_add_ns(struct timespec *ts, long ns);
 
 /* sdp.c */
 struct sdp_attr;

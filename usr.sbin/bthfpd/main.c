@@ -16,6 +16,7 @@
 #include <cuse.h>
 #include <err.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netgraph/bluetooth/include/ng_ubt.h>
 #include <poll.h>
 #include <pthread.h>
@@ -48,10 +49,54 @@ bthfpd_log(int verbose_only, const char *fmt, ...)
 }
 
 static void
+wakeup_pipe_write(int fd)
+{
+	static const char b = 'w';
+	ssize_t n;
+
+	if (fd < 0)
+		return;
+	n = write(fd, &b, 1U);
+	(void)n;
+}
+
+static void
+drain_wakeup_pipe(int fd)
+{
+	char buf[64];
+
+	if (fd < 0)
+		return;
+	while (read(fd, buf, sizeof(buf)) > 0)
+		;
+}
+
+void
+bthfpd_wakeup_sco(struct bthfpd_state *st)
+{
+
+	if (st == NULL)
+		return;
+	wakeup_pipe_write(st->sco_wakeup_pipe[1]);
+}
+
+void
+bthfpd_wakeup_all(struct bthfpd_state *st)
+{
+
+	if (st == NULL)
+		return;
+	wakeup_pipe_write(st->sco_wakeup_pipe[1]);
+	wakeup_pipe_write(st->rfcomm_wakeup_pipe[1]);
+	wakeup_pipe_write(st->ctrl_wakeup_pipe[1]);
+}
+
+static void
 on_signal(int sig __unused)
 {
 
 	g_state.running = 0;
+	bthfpd_wakeup_all(&g_state);
 }
 
 static void
@@ -60,18 +105,48 @@ on_codec_signal(int sig)
 
 	g_codec_switch_req = (sig == SIGUSR1) ?
 	    HFP_CODEC_MSBC : HFP_CODEC_CVSD;
+	bthfpd_wakeup_sco(&g_state);
 }
 
 static void
 sleep_interruptible(struct bthfpd_state *st, int seconds)
 {
-	int i;
+	struct timespec start, now;
+	long timeout_us = (long)seconds * 1000000L;
 
-	for (i = 0; i < seconds * 10 && st->running; i++) {
-		struct timespec req = { 0, 100000000L };
+	clock_gettime(CLOCK_MONOTONIC, &start);
+	while (st->running) {
+		struct pollfd pfd;
+		long elapsed_us, rem_us;
+		int wait_ms, r;
 
-		if (nanosleep(&req, NULL) < 0 && errno == EINTR)
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		elapsed_us = (now.tv_sec - start.tv_sec) * 1000000L +
+		    (now.tv_nsec - start.tv_nsec) / 1000L;
+		rem_us = timeout_us - elapsed_us;
+		if (rem_us <= 0L)
 			break;
+		wait_ms = (int)((rem_us + 999L) / 1000L);
+
+		if (st->rfcomm_wakeup_pipe[0] < 0) {
+			struct timespec req = { rem_us / 1000000L,
+			    (rem_us % 1000000L) * 1000L };
+
+			if (nanosleep(&req, NULL) < 0 && errno == EINTR)
+				break;
+			continue;
+		}
+		pfd.fd = st->rfcomm_wakeup_pipe[0];
+		pfd.events = POLLIN;
+		pfd.revents = 0;
+		r = poll(&pfd, 1, wait_ms);
+		if (r <= 0) {
+			if (r < 0 && errno == EINTR)
+				continue;
+			break;
+		}
+		if ((pfd.revents & POLLIN) != 0)
+			drain_wakeup_pipe(st->rfcomm_wakeup_pipe[0]);
 	}
 }
 
@@ -193,8 +268,8 @@ open_esco_socket(struct bthfpd_state *st, int codec,
 	return (fd);
 }
 
-static void
-timespec_add_ns(struct timespec *ts, long ns)
+void
+bthfpd_timespec_add_ns(struct timespec *ts, long ns)
 {
 
 	ts->tv_nsec += ns;
@@ -258,8 +333,12 @@ pump_sco_tx_frame(struct bthfpd_state *st, int sco_fd, int codec,
 	free_after = BTHFPD_PCM_RING_FRAMES - st->tx_ring.count;
 	pthread_mutex_unlock(&st->audio_mtx);
 
-	if (got > 0 || free_after >= 120U)
+	if (got > 0 || free_after >= 120U) {
+		pthread_mutex_lock(&st->audio_mtx);
+		pthread_cond_broadcast(&st->audio_cv);
+		pthread_mutex_unlock(&st->audio_mtx);
 		cuse_poll_wakeup();
+	}
 
 	if (got == tx_samples && tx_samples > 0)
 		*last_sample = pcm_tx[tx_samples - 1];
@@ -282,7 +361,7 @@ static void
 pump_sco_loop(struct bthfpd_state *st, int sco_fd, int codec,
     const struct ng_btsocket_sco_esco_info *info)
 {
-	struct pollfd pfd;
+	struct pollfd pfds[2];
 	struct timespec next_tx, now;
 	uint8_t rxbuf[256];
 	int16_t pcm_rx[MSBC_SAMPLES_PER_FRAME * 4];
@@ -313,11 +392,18 @@ pump_sco_loop(struct bthfpd_state *st, int sco_fd, int codec,
 	clock_gettime(CLOCK_MONOTONIC, &next_tx);
 
 	while (st->running) {
-		bool want;
+		bool want, is_paused;
+		nfds_t nfds = 1;
+		long rem_us;
+		int wait_ms;
 		int r;
 
+		pthread_mutex_lock(&st->audio_mtx);
+		is_paused = st->paused;
+		pthread_mutex_unlock(&st->audio_mtx);
+
 		pthread_mutex_lock(&st->lock);
-		want = st->sco_want && st->slc_ready;
+		want = st->sco_want && st->slc_ready && !is_paused;
 		pthread_mutex_unlock(&st->lock);
 		if (!want || g_codec_switch_req != 0) {
 			if (g_codec_switch_req != 0)
@@ -330,22 +416,42 @@ pump_sco_loop(struct bthfpd_state *st, int sco_fd, int codec,
 			break;
 		}
 
-		pfd.fd = sco_fd;
-		pfd.events = POLLIN;
-		pfd.revents = 0;
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		rem_us = timespec_diff_us(&next_tx, &now);
+		if (rem_us <= 0L)
+			wait_ms = 0;
+		else {
+			wait_ms = (int)(rem_us / 1000L);
+			if (wait_ms > 10)
+				wait_ms = 10;
+		}
 
-		r = poll(&pfd, 1, 1);
+		pfds[0].fd = sco_fd;
+		pfds[0].events = POLLIN;
+		pfds[0].revents = 0;
+		if (st->sco_wakeup_pipe[0] >= 0) {
+			pfds[1].fd = st->sco_wakeup_pipe[0];
+			pfds[1].events = POLLIN;
+			pfds[1].revents = 0;
+			nfds = 2;
+		}
+
+		r = poll(pfds, nfds, wait_ms);
 		if (r < 0 && errno != EINTR) {
 			bthfpd_log(1, "pump_sco_loop exit: poll err=%d\n",
 			    errno);
 			break;
 		}
-		if (r > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+		if (r > 0 && nfds > 1 && (pfds[1].revents & POLLIN) != 0) {
+			drain_wakeup_pipe(st->sco_wakeup_pipe[0]);
+			continue;
+		}
+		if (r > 0 && (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
 			bthfpd_log(1, "pump_sco_loop exit: poll revents=%#x\n",
-			    pfd.revents);
+			    pfds[0].revents);
 			break;
 		}
-		if (r > 0 && (pfd.revents & POLLIN) != 0) {
+		if (r > 0 && (pfds[0].revents & POLLIN) != 0) {
 			ssize_t n = recv(sco_fd, rxbuf, sizeof(rxbuf), 0);
 
 			if (n <= 0) {
@@ -365,6 +471,7 @@ pump_sco_loop(struct bthfpd_state *st, int sco_fd, int codec,
 					pthread_mutex_lock(&st->audio_mtx);
 					bthfpd_ring_push(&st->rx_ring, pcm_rx,
 					    (size_t)ns);
+					pthread_cond_broadcast(&st->audio_cv);
 					pthread_mutex_unlock(&st->audio_mtx);
 					cuse_poll_wakeup();
 				}
@@ -377,10 +484,12 @@ pump_sco_loop(struct bthfpd_state *st, int sco_fd, int codec,
 				if (k > 0) {
 					if (!st->cfg.no_dsp)
 						bthfpd_dsp_process_rx(
-						    &st->rx_dsp, pcm_rx, k);
+						    &st->rx_dsp, pcm_rx,
+						    k);
 					pthread_mutex_lock(&st->audio_mtx);
 					bthfpd_ring_push(&st->rx_ring, pcm_rx,
 					    k);
+					pthread_cond_broadcast(&st->audio_cv);
 					pthread_mutex_unlock(&st->audio_mtx);
 					cuse_poll_wakeup();
 				}
@@ -395,7 +504,7 @@ pump_sco_loop(struct bthfpd_state *st, int sco_fd, int codec,
 				    errno);
 				break;
 			}
-			timespec_add_ns(&next_tx, interval_ns);
+			bthfpd_timespec_add_ns(&next_tx, interval_ns);
 			if (timespec_diff_us(&now, &next_tx) > 50000L)
 				next_tx = now;
 		}
@@ -413,8 +522,12 @@ sco_thread_fn(void *arg)
 		bool need_bcs = false;
 
 		pthread_mutex_lock(&st->lock);
-		while (st->running && (!st->sco_want || !st->slc_ready)) {
-			struct timespec ts;
+		while (st->running) {
+			bool is_paused;
+
+			pthread_mutex_lock(&st->audio_mtx);
+			is_paused = st->paused;
+			pthread_mutex_unlock(&st->audio_mtx);
 
 			if (g_codec_switch_req != 0) {
 				int req = (int)g_codec_switch_req;
@@ -425,9 +538,9 @@ sco_thread_fn(void *arg)
 				st->active_codec = req;
 				st->bcs_confirmed = 0;
 			}
-			clock_gettime(CLOCK_REALTIME, &ts);
-			ts.tv_sec += 1;
-			pthread_cond_timedwait(&st->sco_cv, &st->lock, &ts);
+			if (st->sco_want && st->slc_ready && !is_paused)
+				break;
+			pthread_cond_wait(&st->sco_cv, &st->lock);
 		}
 		if (!st->running) {
 			pthread_mutex_unlock(&st->lock);
@@ -458,28 +571,31 @@ sco_thread_fn(void *arg)
 
 		if (need_bcs) {
 			char msg[32];
-			int n, tries;
+			struct timespec bcs_deadline;
+			int n;
 
 			n = bthfpd_at_format_bcs(msg, sizeof(msg), codec);
 			if (n > 0 && st->rfcomm_fd >= 0) {
 				bthfpd_log(0, "TX AT: +BCS: %d\n", codec);
 				write_all(st->rfcomm_fd, msg, (size_t)n);
 			}
-			for (tries = 0; tries < 30 && st->running; tries++) {
-				pthread_mutex_lock(&st->lock);
-				if (st->bcs_confirmed != 0 || !st->sco_want) {
-					codec = st->bcs_confirmed;
-					pthread_mutex_unlock(&st->lock);
+			clock_gettime(st->sco_cv_clock, &bcs_deadline);
+			bcs_deadline.tv_sec += 3;
+			pthread_mutex_lock(&st->lock);
+			while (st->running && st->sco_want &&
+			    st->bcs_confirmed == 0) {
+				if (pthread_cond_timedwait(&st->sco_cv,
+				    &st->lock, &bcs_deadline) == ETIMEDOUT)
 					break;
-				}
-				pthread_mutex_unlock(&st->lock);
-				usleep(100000);
 			}
-			if (st->bcs_confirmed == 0) {
+			if (st->bcs_confirmed != 0)
+				codec = st->bcs_confirmed;
+			else if (st->sco_want) {
 				bthfpd_log(0,
 				    "AT+BCS timeout, falling back to CVSD\n");
 				codec = HFP_CODEC_CVSD;
 			}
+			pthread_mutex_unlock(&st->lock);
 		}
 
 		if (!st->running || !st->sco_want)
@@ -509,27 +625,25 @@ sco_thread_fn(void *arg)
 
 		pump_sco_loop(st, fd, codec, &info);
 
-		pthread_mutex_lock(&st->lock);
-		st->sco_active = false;
-		st->sco_fd = -1;
-		st->bcs_confirmed = 0;
-		pthread_mutex_unlock(&st->lock);
 		close(fd);
 		set_ubt_isoc_alt(st->cfg.ubt_node, 0);
 		pthread_mutex_lock(&st->audio_mtx);
 		st->rx_ring.head = st->rx_ring.tail = st->rx_ring.count = 0;
 		st->tx_ring.head = st->tx_ring.tail = st->tx_ring.count = 0;
 		pthread_mutex_unlock(&st->audio_mtx);
+		pthread_mutex_lock(&st->lock);
+		st->sco_active = false;
+		st->sco_fd = -1;
+		st->bcs_confirmed = 0;
 		if (g_codec_switch_req != 0) {
 			int req = (int)g_codec_switch_req;
 
 			g_codec_switch_req = 0;
-			pthread_mutex_lock(&st->lock);
 			st->cfg.codec_pref = (req == HFP_CODEC_MSBC) ?
 			    BTHFPD_CODEC_MSBC : BTHFPD_CODEC_CVSD;
-			st->bcs_confirmed = 0;
-			pthread_mutex_unlock(&st->lock);
 		}
+		pthread_cond_broadcast(&st->sco_cv);
+		pthread_mutex_unlock(&st->lock);
 		bthfpd_log(0, "eSCO audio link closed\n");
 	}
 	return (NULL);
@@ -739,13 +853,66 @@ ensure_acl_encrypted(struct bthfpd_state *st, int *hold_fd_out)
 	}
 
 	if (!have_con) {
-		for (int i = 0; i < 60 && st->running; i++) {
+		struct bt_devfilter con_flt, old_flt;
+		bool have_old_flt = false;
+		struct timespec start, now;
+
+		memset(&con_flt, 0, sizeof(con_flt));
+		bt_devfilter_pkt_set(&con_flt, NG_HCI_EVENT_PKT);
+		bt_devfilter_evt_set(&con_flt, NG_HCI_EVENT_CON_COMPL);
+		bt_devfilter_evt_set(&con_flt, NG_HCI_EVENT_DISCON_COMPL);
+		if (bt_devfilter(hfd, &con_flt, &old_flt) == 0)
+			have_old_flt = true;
+
+		clock_gettime(CLOCK_MONOTONIC, &start);
+		while (st->running) {
+			struct pollfd pfds[2];
+			long elapsed_us, rem_us;
+			int wait_ms, pr;
+
 			have_con = find_open_acl_con(hfd,
 			    &st->cfg.remote_bdaddr, &found);
 			if (have_con)
 				break;
-			usleep(100000);
+
+			clock_gettime(CLOCK_MONOTONIC, &now);
+			elapsed_us = timespec_diff_us(&now, &start);
+			rem_us = 6000000L - elapsed_us;
+			if (rem_us <= 0L)
+				break;
+			wait_ms = (int)((rem_us + 999L) / 1000L);
+			if (wait_ms > 500)
+				wait_ms = 500;
+
+			pfds[0].fd = hold_fd;
+			pfds[0].events = POLLOUT;
+			pfds[0].revents = 0;
+			pfds[1].fd = hfd;
+			pfds[1].events = POLLIN;
+			pfds[1].revents = 0;
+
+			pr = poll(pfds, 2, wait_ms);
+			if (pr < 0) {
+				if (errno == EINTR)
+					continue;
+				break;
+			}
+			if ((pfds[1].revents & POLLIN) != 0) {
+				uint8_t evt_buf[258];
+
+				(void)bt_devrecv(hfd, evt_buf,
+				    sizeof(evt_buf), 0);
+			}
+			if ((pfds[0].revents &
+			    (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+				have_con = find_open_acl_con(hfd,
+				    &st->cfg.remote_bdaddr, &found);
+				break;
+			}
 		}
+
+		if (have_old_flt)
+			(void)bt_devfilter(hfd, &old_flt, NULL);
 	}
 
 	if (!have_con) {
@@ -871,24 +1038,35 @@ run_rfcomm_session(struct bthfpd_state *st, int rfd)
 
 	st->rfcomm_fd = rfd;
 	while (st->running) {
-		struct pollfd pfd;
+		struct pollfd pfds[2];
+		nfds_t nfds = 1;
 		char ch;
 		ssize_t n;
 		int r;
 
-		pfd.fd = rfd;
-		pfd.events = POLLIN;
-		pfd.revents = 0;
-		r = poll(&pfd, 1, 500);
+		pfds[0].fd = rfd;
+		pfds[0].events = POLLIN;
+		pfds[0].revents = 0;
+		if (st->rfcomm_wakeup_pipe[0] >= 0) {
+			pfds[1].fd = st->rfcomm_wakeup_pipe[0];
+			pfds[1].events = POLLIN;
+			pfds[1].revents = 0;
+			nfds = 2;
+		}
+		r = poll(pfds, nfds, -1);
 		if (r < 0) {
 			if (errno == EINTR)
 				continue;
 			break;
 		}
-		if (r == 0)
+		if (nfds > 1 && (pfds[1].revents & POLLIN) != 0) {
+			drain_wakeup_pipe(st->rfcomm_wakeup_pipe[0]);
 			continue;
-		if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)
+		}
+		if ((pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)
 			break;
+		if ((pfds[0].revents & POLLIN) == 0)
+			continue;
 
 		n = read(rfd, &ch, 1);
 		if (n <= 0)
@@ -956,25 +1134,296 @@ run_rfcomm_session(struct bthfpd_state *st, int rfd)
 }
 
 static void
+ctrl_send_reply(struct bthfpd_state *st, const char *msg)
+{
+	size_t len, done = 0U;
+
+	if (st->ctrl_fd < 0 || msg == NULL)
+		return;
+	len = strlen(msg);
+	while (done < len) {
+		ssize_t w = write(st->ctrl_fd, msg + done, len - done);
+
+		if (w < 0) {
+			if (errno == EINTR)
+				continue;
+			if (errno == EAGAIN || errno == EWOULDBLOCK) {
+				struct pollfd pfd = { st->ctrl_fd, POLLOUT, 0 };
+
+				if (poll(&pfd, 1, 200) <= 0) {
+					close(st->ctrl_fd);
+					st->ctrl_fd = -1;
+					return;
+				}
+				continue;
+			}
+			close(st->ctrl_fd);
+			st->ctrl_fd = -1;
+			return;
+		}
+		if (w == 0) {
+			close(st->ctrl_fd);
+			st->ctrl_fd = -1;
+			return;
+		}
+		done += (size_t)w;
+	}
+}
+
+static void
+ctrl_handle_line(struct bthfpd_state *st, const char *line)
+{
+	if (strcmp(line, "SUSPEND") == 0) {
+		struct timespec deadline;
+
+		pthread_mutex_lock(&st->audio_mtx);
+		st->paused = true;
+		st->tx_ring.head = st->tx_ring.tail = st->tx_ring.count = 0;
+		st->rx_ring.head = st->rx_ring.tail = st->rx_ring.count = 0;
+		pthread_cond_broadcast(&st->audio_cv);
+		pthread_mutex_unlock(&st->audio_mtx);
+		cuse_poll_wakeup();
+
+		pthread_mutex_lock(&st->lock);
+		st->sco_want = false;
+		pthread_cond_broadcast(&st->sco_cv);
+		bthfpd_wakeup_sco(st);
+		clock_gettime(st->sco_cv_clock, &deadline);
+		deadline.tv_sec += 3;
+		while (st->running && st->sco_active) {
+			if (pthread_cond_timedwait(&st->sco_cv, &st->lock,
+			    &deadline) == ETIMEDOUT)
+				break;
+		}
+		pthread_mutex_unlock(&st->lock);
+		ctrl_send_reply(st, "OK\n");
+	} else if (strcmp(line, "RESUME") == 0) {
+		pthread_mutex_lock(&st->audio_mtx);
+		st->paused = false;
+		pthread_cond_broadcast(&st->audio_cv);
+		pthread_mutex_unlock(&st->audio_mtx);
+		cuse_poll_wakeup();
+
+		pthread_mutex_lock(&st->lock);
+		if (st->open_clients > 0 || st->cfg.keep_open)
+			st->sco_want = true;
+		pthread_cond_broadcast(&st->sco_cv);
+		pthread_mutex_unlock(&st->lock);
+		bthfpd_wakeup_sco(st);
+		ctrl_send_reply(st, "OK\n");
+	} else if (strncmp(line, "CODEC", 5) == 0 &&
+	    (line[5] == ' ' || line[5] == '\t')) {
+		const char *p = line + 6;
+		int req = 0;
+
+		while (*p == ' ' || *p == '\t')
+			p++;
+		if (strncmp(p, "msbc", 4) == 0 &&
+		    (p[4] == '\0' || p[4] == ' ' || p[4] == '\t'))
+			req = HFP_CODEC_MSBC;
+		else if (strncmp(p, "cvsd", 4) == 0 &&
+		    (p[4] == '\0' || p[4] == ' ' || p[4] == '\t'))
+			req = HFP_CODEC_CVSD;
+
+		if (req == 0) {
+			ctrl_send_reply(st, "ERR invalid\n");
+		} else {
+			g_codec_switch_req = req;
+			pthread_mutex_lock(&st->lock);
+			pthread_cond_broadcast(&st->sco_cv);
+			pthread_mutex_unlock(&st->lock);
+			bthfpd_wakeup_sco(st);
+			ctrl_send_reply(st, "OK\n");
+		}
+	} else if (line[0] != '\0') {
+		ctrl_send_reply(st, "ERR unknown\n");
+	}
+}
+
+static void *
+ctrl_thread_fn(void *arg)
+{
+	struct bthfpd_state *st = arg;
+
+	while (st->running && st->ctrl_fd >= 0) {
+		struct pollfd pfds[2];
+		nfds_t nfds = 1;
+		int r;
+
+		pfds[0].fd = st->ctrl_fd;
+		pfds[0].events = POLLIN;
+		pfds[0].revents = 0;
+		if (st->ctrl_wakeup_pipe[0] >= 0) {
+			pfds[1].fd = st->ctrl_wakeup_pipe[0];
+			pfds[1].events = POLLIN;
+			pfds[1].revents = 0;
+			nfds = 2;
+		}
+		r = poll(pfds, nfds, -1);
+		if (r < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		if (nfds > 1 && (pfds[1].revents & POLLIN) != 0)
+			drain_wakeup_pipe(st->ctrl_wakeup_pipe[0]);
+		if ((pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 &&
+		    (pfds[0].revents & POLLIN) == 0)
+			break;
+		if ((pfds[0].revents & POLLIN) == 0)
+			continue;
+
+		for (;;) {
+			ssize_t n;
+
+			if (st->ctrl_len >= sizeof(st->ctrl_buf)) {
+				st->ctrl_len = 0U;
+				ctrl_send_reply(st, "ERR line_too_long\n");
+				break;
+			}
+			n = read(st->ctrl_fd, st->ctrl_buf + st->ctrl_len,
+			    sizeof(st->ctrl_buf) - st->ctrl_len);
+			if (n < 0) {
+				if (errno == EINTR)
+					continue;
+				if (errno == EAGAIN || errno == EWOULDBLOCK)
+					break;
+				goto done;
+			}
+			if (n == 0)
+				goto done;
+			st->ctrl_len += (size_t)n;
+
+			for (;;) {
+				char *nl = memchr(st->ctrl_buf, '\n',
+				    st->ctrl_len);
+				char line[256];
+				size_t line_bytes, copy_len, rem;
+
+				if (nl == NULL)
+					break;
+				line_bytes = (size_t)(nl - st->ctrl_buf);
+				copy_len = line_bytes;
+				while (copy_len > 0U &&
+				    st->ctrl_buf[copy_len - 1U] == '\r')
+					copy_len--;
+				if (copy_len >= sizeof(line))
+					copy_len = sizeof(line) - 1U;
+				if (copy_len > 0U)
+					memcpy(line, st->ctrl_buf, copy_len);
+				line[copy_len] = '\0';
+				rem = st->ctrl_len - (line_bytes + 1U);
+				if (rem > 0U)
+					memmove(st->ctrl_buf,
+					    st->ctrl_buf + line_bytes + 1U,
+					    rem);
+				st->ctrl_len = rem;
+				ctrl_handle_line(st, line);
+				if (st->ctrl_fd < 0 || !st->running)
+					goto done;
+			}
+		}
+	}
+
+done:
+	if (st->ctrl_fd >= 0) {
+		close(st->ctrl_fd);
+		st->ctrl_fd = -1;
+	}
+	pthread_mutex_lock(&st->audio_mtx);
+	if (st->paused) {
+		st->paused = false;
+		pthread_cond_broadcast(&st->audio_cv);
+	}
+	pthread_mutex_unlock(&st->audio_mtx);
+	cuse_poll_wakeup();
+	return (NULL);
+}
+
+static int
+init_wakeup_pipe(int pfd[2])
+{
+	pfd[0] = -1;
+	pfd[1] = -1;
+	if (pipe(pfd) < 0)
+		return (-1);
+	for (int i = 0; i < 2; i++) {
+		int fd_fl = fcntl(pfd[i], F_GETFD, 0);
+		if (fd_fl >= 0)
+			(void)fcntl(pfd[i], F_SETFD, fd_fl | FD_CLOEXEC);
+		int fl = fcntl(pfd[i], F_GETFL, 0);
+		if (fl >= 0)
+			(void)fcntl(pfd[i], F_SETFL, fl | O_NONBLOCK);
+	}
+	return (0);
+}
+
+static void
+close_wakeup_pipe(int pfd[2])
+{
+	for (int i = 0; i < 2; i++) {
+		if (pfd[i] >= 0) {
+			close(pfd[i]);
+			pfd[i] = -1;
+		}
+	}
+}
+
+static void
+init_ctrl_channel(struct bthfpd_state *st)
+{
+	int fd = st->cfg.ctrl_fd;
+
+	if (fd < 0) {
+		const char *env = getenv("BTHFPD_CTRL_FD");
+		if (env != NULL && env[0] != '\0') {
+			char *endp = NULL;
+			long v = strtol(env, &endp, 10);
+			if (endp != env && *endp == '\0' && v >= 0 && v <= 1024)
+				fd = (int)v;
+		}
+	}
+	if (fd < 0)
+		return;
+	int fl = fcntl(fd, F_GETFL, 0);
+	if (fl >= 0)
+		(void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+	st->ctrl_fd = fd;
+}
+
+static void
 usage(void)
 {
 
 	fprintf(stderr,
 	    "usage: bthfpd -d bdaddr [-u hci_node] [-b ubt_node] "
 	    "[-p auto|hfp|hsp]\n"
-	    "              [-c auto|msbc|cvsd] [-n dsp_name] [-k] [-f] [-v] [-N]\n");
+	    "              [-c auto|msbc|cvsd] [-n dsp_name] [-C ctrl_fd] "
+	    "[-k] [-f] [-v] [-N]\n");
 	exit(1);
 }
 
 int
 main(int argc, char **argv)
 {
-	pthread_t sco_tid;
+	pthread_t sco_tid, ctrl_tid;
+	pthread_condattr_t cattr;
+	bool ctrl_thread_started = false;
 	int ch, has_addr = 0;
 
 	memset(&g_state, 0, sizeof(g_state));
 	g_state.rfcomm_fd = -1;
 	g_state.sco_fd = -1;
+	g_state.ctrl_fd = -1;
+	g_state.cfg.ctrl_fd = -1;
+	g_state.sco_wakeup_pipe[0] = -1;
+	g_state.sco_wakeup_pipe[1] = -1;
+	g_state.rfcomm_wakeup_pipe[0] = -1;
+	g_state.rfcomm_wakeup_pipe[1] = -1;
+	g_state.ctrl_wakeup_pipe[0] = -1;
+	g_state.ctrl_wakeup_pipe[1] = -1;
+	g_state.sco_cv_clock = CLOCK_REALTIME;
+	g_state.audio_cv_clock = CLOCK_REALTIME;
 	g_state.running = 1;
 	strlcpy(g_state.cfg.hci_node, "ubt0hci", sizeof(g_state.cfg.hci_node));
 	strlcpy(g_state.cfg.ubt_node, "ubt0", sizeof(g_state.cfg.ubt_node));
@@ -983,7 +1432,7 @@ main(int argc, char **argv)
 	g_state.cfg.profile_mode = BTHFPD_PROFILE_AUTO;
 	g_state.cfg.codec_pref = BTHFPD_CODEC_AUTO;
 
-	while ((ch = getopt(argc, argv, "d:u:b:p:c:n:kfvN")) != -1) {
+	while ((ch = getopt(argc, argv, "d:u:b:p:c:n:C:kfvN")) != -1) {
 		switch (ch) {
 		case 'd':
 			if (!bt_aton(optarg, &g_state.cfg.remote_bdaddr))
@@ -1022,6 +1471,14 @@ main(int argc, char **argv)
 			strlcpy(g_state.cfg.dsp_name, optarg,
 			    sizeof(g_state.cfg.dsp_name));
 			break;
+		case 'C': {
+			char *endp = NULL;
+			long v = strtol(optarg, &endp, 10);
+			if (endp == optarg || *endp != '\0' || v < 0 || v > 1024)
+				errx(1, "invalid ctrl fd: %s", optarg);
+			g_state.cfg.ctrl_fd = (int)v;
+			break;
+		}
 		case 'k':
 			g_state.cfg.keep_open = true;
 			g_state.sco_want = true;
@@ -1046,8 +1503,22 @@ main(int argc, char **argv)
 		err(1, "bt_devaddr(%s)", g_state.cfg.hci_node);
 
 	pthread_mutex_init(&g_state.lock, NULL);
-	pthread_cond_init(&g_state.sco_cv, NULL);
+	if (pthread_condattr_init(&cattr) == 0) {
+		if (pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC) == 0) {
+			g_state.sco_cv_clock = CLOCK_MONOTONIC;
+			g_state.audio_cv_clock = CLOCK_MONOTONIC;
+		}
+		pthread_cond_init(&g_state.sco_cv, &cattr);
+		pthread_cond_init(&g_state.audio_cv, &cattr);
+		pthread_condattr_destroy(&cattr);
+	} else {
+		pthread_cond_init(&g_state.sco_cv, NULL);
+		pthread_cond_init(&g_state.audio_cv, NULL);
+	}
 	pthread_mutex_init(&g_state.audio_mtx, NULL);
+	(void)init_wakeup_pipe(g_state.sco_wakeup_pipe);
+	(void)init_wakeup_pipe(g_state.rfcomm_wakeup_pipe);
+	(void)init_wakeup_pipe(g_state.ctrl_wakeup_pipe);
 
 	if (!g_state.cfg.foreground) {
 		if (daemon(0, 0) < 0)
@@ -1070,6 +1541,15 @@ main(int argc, char **argv)
 
 	if (bthfpd_audio_init(&g_state) < 0)
 		return (1);
+
+	init_ctrl_channel(&g_state);
+	if (g_state.ctrl_fd >= 0) {
+		ctrl_send_reply(&g_state, "READY\n");
+		if (g_state.ctrl_fd >= 0 &&
+		    pthread_create(&ctrl_tid, NULL, ctrl_thread_fn,
+		    &g_state) == 0)
+			ctrl_thread_started = true;
+	}
 
 	if (pthread_create(&sco_tid, NULL, sco_thread_fn, &g_state) != 0)
 		err(1, "pthread_create(sco)");
@@ -1159,9 +1639,20 @@ main(int argc, char **argv)
 	pthread_mutex_lock(&g_state.lock);
 	pthread_cond_broadcast(&g_state.sco_cv);
 	pthread_mutex_unlock(&g_state.lock);
+	bthfpd_wakeup_all(&g_state);
 
 	pthread_join(sco_tid, NULL);
+	if (ctrl_thread_started)
+		pthread_join(ctrl_tid, NULL);
+	if (g_state.ctrl_fd >= 0) {
+		close(g_state.ctrl_fd);
+		g_state.ctrl_fd = -1;
+	}
 	bthfpd_audio_shutdown(&g_state);
+	close_wakeup_pipe(g_state.ctrl_wakeup_pipe);
+	close_wakeup_pipe(g_state.rfcomm_wakeup_pipe);
+	close_wakeup_pipe(g_state.sco_wakeup_pipe);
+	pthread_cond_destroy(&g_state.audio_cv);
 	pthread_mutex_destroy(&g_state.audio_mtx);
 	pthread_cond_destroy(&g_state.sco_cv);
 	pthread_mutex_destroy(&g_state.lock);

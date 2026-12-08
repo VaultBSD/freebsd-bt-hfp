@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "bthfpd.h"
@@ -89,6 +90,7 @@ cuse_open_cb(struct cuse_dev *cdev, int fflags)
 {
 	struct bthfpd_state *st = cuse_dev_get_priv0(cdev);
 	struct bthfpd_client *cl;
+	bool is_paused;
 
 	cl = calloc(1, sizeof(*cl));
 	if (cl == NULL)
@@ -105,11 +107,17 @@ cuse_open_cb(struct cuse_dev *cdev, int fflags)
 
 	cuse_dev_set_per_file_handle(cdev, cl);
 
+	pthread_mutex_lock(&st->audio_mtx);
+	is_paused = st->paused;
+	pthread_mutex_unlock(&st->audio_mtx);
+
 	pthread_mutex_lock(&st->lock);
 	st->open_clients++;
-	st->sco_want = true;
+	if (!is_paused)
+		st->sco_want = true;
 	pthread_cond_broadcast(&st->sco_cv);
 	pthread_mutex_unlock(&st->lock);
+	bthfpd_wakeup_sco(st);
 
 	bthfpd_log(1, "cuse: client opened /dev/%s (clients=%d)\n",
 	    st->cfg.dsp_name, st->open_clients);
@@ -131,15 +139,26 @@ cuse_close_cb(struct cuse_dev *cdev, int fflags __unused)
 		st->open_clients--;
 	if (st->open_clients == 0 && !st->cfg.keep_open) {
 		st->sco_want = false;
-		pthread_cond_broadcast(&st->sco_cv);
 	}
+	pthread_cond_broadcast(&st->sco_cv);
 	pthread_mutex_unlock(&st->lock);
+	bthfpd_wakeup_sco(st);
 
 	bthfpd_log(1, "cuse: client closed /dev/%s (clients=%d)\n",
 	    st->cfg.dsp_name, st->open_clients);
 	free(cl);
 	cuse_dev_set_per_file_handle(cdev, NULL);
 	return (CUSE_ERR_NONE);
+}
+
+static void
+wait_audio_cv_brief(struct bthfpd_state *st)
+{
+	struct timespec ts;
+
+	clock_gettime(st->audio_cv_clock, &ts);
+	bthfpd_timespec_add_ns(&ts, 50000000L);
+	(void)pthread_cond_timedwait(&st->audio_cv, &st->audio_mtx, &ts);
 }
 
 static int
@@ -162,11 +181,16 @@ cuse_read_cb(struct cuse_dev *cdev, int fflags, void *user_ptr, int len)
 	if (need_frames * (size_t)cl->channels > nitems(out))
 		need_frames = nitems(out) / (size_t)cl->channels;
 
+	pthread_mutex_lock(&st->audio_mtx);
 	for (;;) {
-		if (!st->running)
+		if (!st->running) {
+			pthread_mutex_unlock(&st->audio_mtx);
 			return (CUSE_ERR_NO_DEVICE);
-		if (cuse_got_peer_signal() == 0)
+		}
+		if (cuse_got_peer_signal() == 0) {
+			pthread_mutex_unlock(&st->audio_mtx);
 			return (CUSE_ERR_SIGNAL);
+		}
 
 		sco_rate = active_sco_rate(st);
 		sco_need = (need_frames * (size_t)sco_rate +
@@ -176,19 +200,19 @@ cuse_read_cb(struct cuse_dev *cdev, int fflags, void *user_ptr, int len)
 		if (sco_need > nitems(mono_in))
 			sco_need = nitems(mono_in);
 
-		pthread_mutex_lock(&st->audio_mtx);
-		if (st->rx_ring.count >= sco_need) {
+		if (!st->paused && st->rx_ring.count >= sco_need) {
 			got = bthfpd_ring_pop(&st->rx_ring, mono_in, sco_need);
-			pthread_mutex_unlock(&st->audio_mtx);
 			break;
 		}
-		pthread_mutex_unlock(&st->audio_mtx);
 
-		if ((fflags & CUSE_FFLAG_NONBLOCK) != 0 || cl->nonblock)
+		if ((fflags & CUSE_FFLAG_NONBLOCK) != 0 || cl->nonblock) {
+			pthread_mutex_unlock(&st->audio_mtx);
 			return (CUSE_ERR_WOULDBLOCK);
+		}
 
-		usleep(3000);
+		wait_audio_cv_brief(st);
 	}
+	pthread_mutex_unlock(&st->audio_mtx);
 
 	for (i = 0; i < need_frames; i++) {
 		int16_t s;
@@ -246,6 +270,24 @@ cuse_write_cb(struct cuse_dev *cdev, int fflags, const void *user_ptr, int len)
 	if (in_frames * (size_t)cl->channels > nitems(in))
 		in_frames = nitems(in) / (size_t)cl->channels;
 
+	pthread_mutex_lock(&st->audio_mtx);
+	while (st->paused) {
+		if (!st->running) {
+			pthread_mutex_unlock(&st->audio_mtx);
+			return (CUSE_ERR_NO_DEVICE);
+		}
+		if (cuse_got_peer_signal() == 0) {
+			pthread_mutex_unlock(&st->audio_mtx);
+			return (CUSE_ERR_SIGNAL);
+		}
+		if ((fflags & CUSE_FFLAG_NONBLOCK) != 0 || cl->nonblock) {
+			pthread_mutex_unlock(&st->audio_mtx);
+			return (CUSE_ERR_WOULDBLOCK);
+		}
+		wait_audio_cv_brief(st);
+	}
+	pthread_mutex_unlock(&st->audio_mtx);
+
 	cuse_err = cuse_copy_in(user_ptr, in, (int)(in_frames * frame_bytes));
 	if (cuse_err != CUSE_ERR_NONE)
 		return (cuse_err);
@@ -291,25 +333,30 @@ cuse_write_cb(struct cuse_dev *cdev, int fflags, const void *user_ptr, int len)
 		mono_out[i] = (int16_t)s;
 	}
 
+	pthread_mutex_lock(&st->audio_mtx);
 	for (;;) {
-		if (!st->running)
-			return (CUSE_ERR_NO_DEVICE);
-		if (cuse_got_peer_signal() == 0)
-			return (CUSE_ERR_SIGNAL);
-
-		pthread_mutex_lock(&st->audio_mtx);
-		if (ring_free(&st->tx_ring) >= sco_frames) {
-			bthfpd_ring_push(&st->tx_ring, mono_out, sco_frames);
+		if (!st->running) {
 			pthread_mutex_unlock(&st->audio_mtx);
+			return (CUSE_ERR_NO_DEVICE);
+		}
+		if (cuse_got_peer_signal() == 0) {
+			pthread_mutex_unlock(&st->audio_mtx);
+			return (CUSE_ERR_SIGNAL);
+		}
+
+		if (!st->paused && ring_free(&st->tx_ring) >= sco_frames) {
+			bthfpd_ring_push(&st->tx_ring, mono_out, sco_frames);
 			break;
 		}
-		pthread_mutex_unlock(&st->audio_mtx);
 
-		if ((fflags & CUSE_FFLAG_NONBLOCK) != 0 || cl->nonblock)
+		if ((fflags & CUSE_FFLAG_NONBLOCK) != 0 || cl->nonblock) {
+			pthread_mutex_unlock(&st->audio_mtx);
 			return (CUSE_ERR_WOULDBLOCK);
+		}
 
-		usleep(3000);
+		wait_audio_cv_brief(st);
 	}
+	pthread_mutex_unlock(&st->audio_mtx);
 
 	cl->tx_bytes += in_frames * frame_bytes;
 	return ((int)(in_frames * frame_bytes));
@@ -350,6 +397,7 @@ cuse_ioctl_cb(struct cuse_dev *cdev, int fflags __unused, unsigned long cmd,
 		pthread_mutex_lock(&st->audio_mtx);
 		st->tx_ring.head = st->tx_ring.tail = st->tx_ring.count = 0;
 		st->rx_ring.head = st->rx_ring.tail = st->rx_ring.count = 0;
+		pthread_cond_broadcast(&st->audio_cv);
 		pthread_mutex_unlock(&st->audio_mtx);
 		cuse_poll_wakeup();
 		break;
@@ -448,11 +496,17 @@ cuse_ioctl_cb(struct cuse_dev *cdev, int fflags __unused, unsigned long cmd,
 		pthread_mutex_lock(&st->audio_mtx);
 		data.bi.fragsize = cl->frag_size;
 		data.bi.fragstotal = BTHFPD_FRAGS_TOTAL;
-		data.bi.bytes = (int)(st->rx_ring.count *
-		    (size_t)cl->channels * sizeof(int16_t));
-		if (data.bi.bytes > cl->frag_size * BTHFPD_FRAGS_TOTAL)
-			data.bi.bytes = cl->frag_size * BTHFPD_FRAGS_TOTAL;
-		data.bi.fragments = data.bi.bytes / cl->frag_size;
+		if (st->paused) {
+			data.bi.bytes = 0;
+			data.bi.fragments = 0;
+		} else {
+			data.bi.bytes = (int)(st->rx_ring.count *
+			    (size_t)cl->channels * sizeof(int16_t));
+			if (data.bi.bytes > cl->frag_size * BTHFPD_FRAGS_TOTAL)
+				data.bi.bytes =
+				    cl->frag_size * BTHFPD_FRAGS_TOTAL;
+			data.bi.fragments = data.bi.bytes / cl->frag_size;
+		}
 		pthread_mutex_unlock(&st->audio_mtx);
 		break;
 
@@ -460,11 +514,15 @@ cuse_ioctl_cb(struct cuse_dev *cdev, int fflags __unused, unsigned long cmd,
 		int avail;
 
 		pthread_mutex_lock(&st->audio_mtx);
-		avail = (int)(ring_free(&st->tx_ring) *
-		    (size_t)cl->channels * sizeof(int16_t));
+		if (st->paused) {
+			avail = 0;
+		} else {
+			avail = (int)(ring_free(&st->tx_ring) *
+			    (size_t)cl->channels * sizeof(int16_t));
+			if (avail > cl->frag_size * BTHFPD_FRAGS_TOTAL)
+				avail = cl->frag_size * BTHFPD_FRAGS_TOTAL;
+		}
 		pthread_mutex_unlock(&st->audio_mtx);
-		if (avail > cl->frag_size * BTHFPD_FRAGS_TOTAL)
-			avail = cl->frag_size * BTHFPD_FRAGS_TOTAL;
 		data.bi.fragsize = cl->frag_size;
 		data.bi.fragstotal = BTHFPD_FRAGS_TOTAL;
 		data.bi.bytes = avail;
@@ -598,6 +656,10 @@ cuse_poll_cb(struct cuse_dev *cdev, int fflags __unused, int events)
 	st = cl->st;
 	min_tx = client_tx_frag_sco_frames(cl, active_sco_rate(st));
 	pthread_mutex_lock(&st->audio_mtx);
+	if (st->paused) {
+		pthread_mutex_unlock(&st->audio_mtx);
+		return (CUSE_POLL_NONE);
+	}
 	if ((events & CUSE_POLL_READ) != 0 && st->rx_ring.count > 0)
 		revents |= CUSE_POLL_READ;
 	if ((events & CUSE_POLL_WRITE) != 0 &&
@@ -666,7 +728,11 @@ bthfpd_audio_shutdown(struct bthfpd_state *st)
 	int i;
 
 	st->running = 0;
+	pthread_mutex_lock(&st->audio_mtx);
+	pthread_cond_broadcast(&st->audio_cv);
+	pthread_mutex_unlock(&st->audio_mtx);
 	cuse_poll_wakeup();
+	bthfpd_wakeup_all(st);
 	if (st->cdev != NULL) {
 		cuse_dev_destroy(st->cdev);
 		st->cdev = NULL;
