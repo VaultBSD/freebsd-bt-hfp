@@ -25,6 +25,8 @@
 #define BTHFPD_FRAG_BYTES_DEF	1024
 #define BTHFPD_FRAGS_TOTAL	16
 #define BTHFPD_CUSE_WORKERS	2
+#define BTHFPD_CUSE_IO_SAMPLES	4096U
+#define BTHFPD_CUSE_SCO_SAMPLES	4096U
 
 struct bthfpd_client {
 	struct bthfpd_state	*st;
@@ -41,13 +43,6 @@ struct bthfpd_client {
 
 static pthread_t	cuse_workers[BTHFPD_CUSE_WORKERS];
 static int		cuse_workers_started;
-
-static uint32_t
-ring_free(const struct bthfpd_ring *r)
-{
-
-	return (BTHFPD_PCM_RING_FRAMES - r->count);
-}
 
 void
 bthfpd_ring_push(struct bthfpd_ring *r, const int16_t *samples, size_t count)
@@ -83,6 +78,148 @@ active_sco_rate(struct bthfpd_state *st)
 {
 
 	return ((st->active_codec == HFP_CODEC_MSBC) ? 16000 : 8000);
+}
+
+static size_t
+client_clamp_rate(const struct bthfpd_client *cl)
+{
+
+	return ((cl->rate > 0) ? (size_t)cl->rate : 16000U);
+}
+
+static size_t
+client_frame_bytes(const struct bthfpd_client *cl)
+{
+	size_t ch = (cl->channels > 0) ? (size_t)cl->channels : 1U;
+
+	return (ch * sizeof(int16_t));
+}
+
+static size_t
+client_frag_frames(const struct bthfpd_client *cl)
+{
+	size_t ch = (cl->channels > 0) ? (size_t)cl->channels : 1U;
+	size_t fb = ch * sizeof(int16_t);
+	size_t frames = (cl->frag_size > 0) ? ((size_t)cl->frag_size / fb) : 1U;
+
+	if (frames == 0U)
+		frames = 1U;
+	if (frames * ch > BTHFPD_CUSE_IO_SAMPLES)
+		frames = BTHFPD_CUSE_IO_SAMPLES / ch;
+	return (frames);
+}
+
+static size_t
+client_rx_sco_need(size_t need_frames, size_t cl_rate, int sco_rate)
+{
+	size_t sco_need = (size_t)(((uint64_t)need_frames *
+	    (uint64_t)sco_rate + (uint64_t)cl_rate - 1ULL) /
+	    (uint64_t)cl_rate);
+
+	return ((sco_need == 0U) ? 1U : sco_need);
+}
+
+static size_t
+client_tx_sco_frames(size_t in_frames, size_t cl_rate, int sco_rate)
+{
+	size_t sco_frames = (size_t)(((uint64_t)in_frames *
+	    (uint64_t)sco_rate) / (uint64_t)cl_rate);
+
+	return ((sco_frames == 0U) ? 1U : sco_frames);
+}
+
+static size_t
+client_rx_frag_sco_frames(const struct bthfpd_client *cl, int sco_rate)
+{
+	size_t need = client_rx_sco_need(client_frag_frames(cl),
+	    client_clamp_rate(cl), sco_rate);
+
+	if (need > BTHFPD_CUSE_SCO_SAMPLES)
+		need = BTHFPD_CUSE_SCO_SAMPLES;
+	return (need);
+}
+
+static size_t
+client_tx_frag_sco_frames(const struct bthfpd_client *cl, int sco_rate)
+{
+	size_t frames = client_tx_sco_frames(client_frag_frames(cl),
+	    client_clamp_rate(cl), sco_rate);
+
+	if (frames > BTHFPD_CUSE_SCO_SAMPLES)
+		frames = BTHFPD_CUSE_SCO_SAMPLES;
+	return (frames);
+}
+
+static size_t
+client_tx_limit_sco_frames(const struct bthfpd_client *cl, int sco_rate,
+    size_t req_sco_frames)
+{
+	size_t cap = client_tx_frag_sco_frames(cl, sco_rate) *
+	    BTHFPD_FRAGS_TOTAL;
+
+	if (cap < req_sco_frames)
+		cap = req_sco_frames;
+	if (cap > BTHFPD_PCM_RING_FRAMES)
+		cap = BTHFPD_PCM_RING_FRAMES;
+	return (cap);
+}
+
+static size_t
+ring_avail_below(const struct bthfpd_ring *r, size_t limit)
+{
+
+	return ((r->count < limit) ? (limit - r->count) : 0U);
+}
+
+static int
+client_rx_avail_bytes(const struct bthfpd_client *cl, int sco_rate,
+    size_t rx_count)
+{
+	size_t cl_rate = client_clamp_rate(cl);
+	size_t fb = client_frame_bytes(cl);
+	size_t max_bytes = (size_t)cl->frag_size * BTHFPD_FRAGS_TOTAL;
+	uint64_t frames = ((uint64_t)rx_count * (uint64_t)cl_rate) /
+	    (uint64_t)sco_rate;
+	uint64_t bytes = frames * (uint64_t)fb;
+
+	if (bytes > max_bytes)
+		bytes = max_bytes;
+	return ((int)bytes);
+}
+
+static int
+client_tx_avail_bytes(const struct bthfpd_client *cl, int sco_rate,
+    size_t tx_avail_sco)
+{
+	size_t cl_rate = client_clamp_rate(cl);
+	size_t fb = client_frame_bytes(cl);
+	size_t max_bytes = (size_t)cl->frag_size * BTHFPD_FRAGS_TOTAL;
+	uint64_t frames, bytes;
+
+	if (tx_avail_sco == 0U)
+		return (0);
+	/* Inverse of floor(in_frames * sco_rate / cl_rate) <= tx_avail_sco. */
+	frames = (((uint64_t)tx_avail_sco + 1ULL) * (uint64_t)cl_rate - 1ULL) /
+	    (uint64_t)sco_rate;
+	bytes = frames * (uint64_t)fb;
+	if (bytes > max_bytes)
+		bytes = max_bytes;
+	return ((int)bytes);
+}
+
+static int
+client_tx_delay_bytes(const struct bthfpd_client *cl, int sco_rate,
+    size_t tx_count)
+{
+	size_t cl_rate = client_clamp_rate(cl);
+	size_t fb = client_frame_bytes(cl);
+	uint64_t frames = ((uint64_t)tx_count * (uint64_t)cl_rate) /
+	    (uint64_t)sco_rate;
+	uint64_t bytes = frames * (uint64_t)fb;
+
+	if (bytes > (uint64_t)INT32_MAX)
+		bytes = (uint64_t)INT32_MAX;
+	return ((int)bytes);
 }
 
 static int
@@ -130,6 +267,8 @@ cuse_close_cb(struct cuse_dev *cdev, int fflags __unused)
 	struct bthfpd_client *cl = cuse_dev_get_per_file_handle(cdev);
 	struct bthfpd_state *st;
 
+	bool no_clients;
+
 	if (cl == NULL)
 		return (CUSE_ERR_NONE);
 
@@ -140,8 +279,15 @@ cuse_close_cb(struct cuse_dev *cdev, int fflags __unused)
 	if (st->open_clients == 0 && !st->cfg.keep_open) {
 		st->sco_want = false;
 	}
+	no_clients = (st->open_clients == 0);
 	pthread_cond_broadcast(&st->sco_cv);
 	pthread_mutex_unlock(&st->lock);
+	if (no_clients) {
+		pthread_mutex_lock(&st->audio_mtx);
+		st->poll_rx_armed = false;
+		st->poll_tx_armed = false;
+		pthread_mutex_unlock(&st->audio_mtx);
+	}
 	bthfpd_wakeup_sco(st);
 
 	bthfpd_log(1, "cuse: client closed /dev/%s (clients=%d)\n",
@@ -166,20 +312,22 @@ cuse_read_cb(struct cuse_dev *cdev, int fflags, void *user_ptr, int len)
 {
 	struct bthfpd_client *cl = cuse_dev_get_per_file_handle(cdev);
 	struct bthfpd_state *st;
-	int16_t out[4096], mono_in[2048];
-	size_t frame_bytes, need_frames, sco_need, got, i;
+	int16_t out[BTHFPD_CUSE_IO_SAMPLES], mono_in[BTHFPD_CUSE_SCO_SAMPLES];
+	size_t frame_bytes, cl_rate, max_frames, need_frames, sco_need, got, i;
 	int sco_rate, cuse_err;
 
 	if (cl == NULL || len <= 0)
 		return (CUSE_ERR_INVALID);
 
 	st = cl->st;
-	frame_bytes = (size_t)cl->channels * sizeof(int16_t);
-	need_frames = (size_t)len / frame_bytes;
-	if (need_frames == 0)
+	cl_rate = client_clamp_rate(cl);
+	frame_bytes = client_frame_bytes(cl);
+	max_frames = (size_t)len / frame_bytes;
+	if (max_frames == 0)
 		return (0);
-	if (need_frames * (size_t)cl->channels > nitems(out))
-		need_frames = nitems(out) / (size_t)cl->channels;
+	if (max_frames * (size_t)cl->channels > nitems(out))
+		max_frames = nitems(out) / (size_t)cl->channels;
+	need_frames = max_frames;
 
 	pthread_mutex_lock(&st->audio_mtx);
 	for (;;) {
@@ -193,12 +341,15 @@ cuse_read_cb(struct cuse_dev *cdev, int fflags, void *user_ptr, int len)
 		}
 
 		sco_rate = active_sco_rate(st);
-		sco_need = (need_frames * (size_t)sco_rate +
-		    (size_t)cl->rate - 1U) / (size_t)cl->rate;
-		if (sco_need == 0)
-			sco_need = 1;
-		if (sco_need > nitems(mono_in))
+		need_frames = max_frames;
+		sco_need = client_rx_sco_need(need_frames, cl_rate, sco_rate);
+		if (sco_need > nitems(mono_in)) {
 			sco_need = nitems(mono_in);
+			need_frames = (size_t)(((uint64_t)nitems(mono_in) *
+			    (uint64_t)cl_rate) / (uint64_t)sco_rate);
+			if (need_frames == 0U)
+				need_frames = 1U;
+		}
 
 		if (!st->paused && st->rx_ring.count >= sco_need) {
 			got = bthfpd_ring_pop(&st->rx_ring, mono_in, sco_need);
@@ -255,20 +406,36 @@ cuse_write_cb(struct cuse_dev *cdev, int fflags, const void *user_ptr, int len)
 {
 	struct bthfpd_client *cl = cuse_dev_get_per_file_handle(cdev);
 	struct bthfpd_state *st;
-	int16_t in[4096], mono_out[2048];
-	size_t frame_bytes, in_frames, sco_frames, i;
+	int16_t in[BTHFPD_CUSE_IO_SAMPLES], mono_out[BTHFPD_CUSE_SCO_SAMPLES];
+	size_t frame_bytes, cl_rate, in_frames, sco_frames, tx_limit, i;
 	int sco_rate, cuse_err;
 
 	if (cl == NULL || len <= 0)
 		return (CUSE_ERR_INVALID);
 
 	st = cl->st;
-	frame_bytes = (size_t)cl->channels * sizeof(int16_t);
+	cl_rate = client_clamp_rate(cl);
+	frame_bytes = client_frame_bytes(cl);
 	in_frames = (size_t)len / frame_bytes;
 	if (in_frames == 0)
 		return (0);
 	if (in_frames * (size_t)cl->channels > nitems(in))
 		in_frames = nitems(in) / (size_t)cl->channels;
+
+	sco_rate = active_sco_rate(st);
+	sco_frames = client_tx_sco_frames(in_frames, cl_rate, sco_rate);
+	if (sco_frames > nitems(mono_out)) {
+		size_t cap_in = (size_t)((((uint64_t)nitems(mono_out) + 1ULL) *
+		    (uint64_t)cl_rate - 1ULL) / (uint64_t)sco_rate);
+
+		if (cap_in == 0U)
+			cap_in = 1U;
+		if (cap_in < in_frames)
+			in_frames = cap_in;
+		sco_frames = client_tx_sco_frames(in_frames, cl_rate, sco_rate);
+		if (sco_frames > nitems(mono_out))
+			sco_frames = nitems(mono_out);
+	}
 
 	pthread_mutex_lock(&st->audio_mtx);
 	while (st->paused) {
@@ -291,13 +458,6 @@ cuse_write_cb(struct cuse_dev *cdev, int fflags, const void *user_ptr, int len)
 	cuse_err = cuse_copy_in(user_ptr, in, (int)(in_frames * frame_bytes));
 	if (cuse_err != CUSE_ERR_NONE)
 		return (cuse_err);
-
-	sco_rate = active_sco_rate(st);
-	sco_frames = (in_frames * (size_t)sco_rate) / (size_t)cl->rate;
-	if (sco_frames == 0)
-		sco_frames = 1;
-	if (sco_frames > nitems(mono_out))
-		sco_frames = nitems(mono_out);
 
 	for (i = 0; i < sco_frames; i++) {
 		int32_t s;
@@ -333,6 +493,7 @@ cuse_write_cb(struct cuse_dev *cdev, int fflags, const void *user_ptr, int len)
 		mono_out[i] = (int16_t)s;
 	}
 
+	tx_limit = client_tx_limit_sco_frames(cl, sco_rate, sco_frames);
 	pthread_mutex_lock(&st->audio_mtx);
 	for (;;) {
 		if (!st->running) {
@@ -344,7 +505,8 @@ cuse_write_cb(struct cuse_dev *cdev, int fflags, const void *user_ptr, int len)
 			return (CUSE_ERR_SIGNAL);
 		}
 
-		if (!st->paused && ring_free(&st->tx_ring) >= sco_frames) {
+		if (!st->paused &&
+		    ring_avail_below(&st->tx_ring, tx_limit) >= sco_frames) {
 			bthfpd_ring_push(&st->tx_ring, mono_out, sco_frames);
 			break;
 		}
@@ -397,6 +559,8 @@ cuse_ioctl_cb(struct cuse_dev *cdev, int fflags __unused, unsigned long cmd,
 		pthread_mutex_lock(&st->audio_mtx);
 		st->tx_ring.head = st->tx_ring.tail = st->tx_ring.count = 0;
 		st->rx_ring.head = st->rx_ring.tail = st->rx_ring.count = 0;
+		st->poll_rx_armed = false;
+		st->poll_tx_armed = false;
 		pthread_cond_broadcast(&st->audio_cv);
 		pthread_mutex_unlock(&st->audio_mtx);
 		cuse_poll_wakeup();
@@ -492,7 +656,9 @@ cuse_ioctl_cb(struct cuse_dev *cdev, int fflags __unused, unsigned long cmd,
 		break;
 	}
 
-	case SNDCTL_DSP_GETISPACE:
+	case SNDCTL_DSP_GETISPACE: {
+		int sco_rate = active_sco_rate(st);
+
 		pthread_mutex_lock(&st->audio_mtx);
 		data.bi.fragsize = cl->frag_size;
 		data.bi.fragstotal = BTHFPD_FRAGS_TOTAL;
@@ -500,27 +666,27 @@ cuse_ioctl_cb(struct cuse_dev *cdev, int fflags __unused, unsigned long cmd,
 			data.bi.bytes = 0;
 			data.bi.fragments = 0;
 		} else {
-			data.bi.bytes = (int)(st->rx_ring.count *
-			    (size_t)cl->channels * sizeof(int16_t));
-			if (data.bi.bytes > cl->frag_size * BTHFPD_FRAGS_TOTAL)
-				data.bi.bytes =
-				    cl->frag_size * BTHFPD_FRAGS_TOTAL;
+			data.bi.bytes = client_rx_avail_bytes(cl, sco_rate,
+			    st->rx_ring.count);
 			data.bi.fragments = data.bi.bytes / cl->frag_size;
 		}
 		pthread_mutex_unlock(&st->audio_mtx);
 		break;
+	}
 
 	case SNDCTL_DSP_GETOSPACE: {
+		int sco_rate = active_sco_rate(st);
+		size_t min_tx = client_tx_frag_sco_frames(cl, sco_rate);
+		size_t tx_limit = client_tx_limit_sco_frames(cl, sco_rate,
+		    min_tx);
 		int avail;
 
 		pthread_mutex_lock(&st->audio_mtx);
 		if (st->paused) {
 			avail = 0;
 		} else {
-			avail = (int)(ring_free(&st->tx_ring) *
-			    (size_t)cl->channels * sizeof(int16_t));
-			if (avail > cl->frag_size * BTHFPD_FRAGS_TOTAL)
-				avail = cl->frag_size * BTHFPD_FRAGS_TOTAL;
+			avail = client_tx_avail_bytes(cl, sco_rate,
+			    ring_avail_below(&st->tx_ring, tx_limit));
 		}
 		pthread_mutex_unlock(&st->audio_mtx);
 		data.bi.fragsize = cl->frag_size;
@@ -530,12 +696,15 @@ cuse_ioctl_cb(struct cuse_dev *cdev, int fflags __unused, unsigned long cmd,
 		break;
 	}
 
-	case SNDCTL_DSP_GETODELAY:
+	case SNDCTL_DSP_GETODELAY: {
+		int sco_rate = active_sco_rate(st);
+
 		pthread_mutex_lock(&st->audio_mtx);
-		data.val = (int)(st->tx_ring.count *
-		    (size_t)cl->channels * sizeof(int16_t));
+		data.val = st->paused ? 0 : client_tx_delay_bytes(cl, sco_rate,
+		    st->tx_ring.count);
 		pthread_mutex_unlock(&st->audio_mtx);
 		break;
+	}
 
 	case SNDCTL_DSP_GETIPTR:
 		data.ci.bytes = (int)(cl->rx_bytes & 0x7FFFFFFF);
@@ -554,6 +723,8 @@ cuse_ioctl_cb(struct cuse_dev *cdev, int fflags __unused, unsigned long cmd,
 	case SNDCTL_DSP_SETTRIGGER:
 		cl->rx_enabled = ((data.val & PCM_ENABLE_INPUT) != 0);
 		cl->tx_enabled = ((data.val & PCM_ENABLE_OUTPUT) != 0);
+		if (cl->rx_enabled || cl->tx_enabled)
+			cuse_poll_wakeup();
 		break;
 
 	case SNDCTL_DSP_GETTRIGGER:
@@ -597,7 +768,7 @@ cuse_ioctl_cb(struct cuse_dev *cdev, int fflags __unused, unsigned long cmd,
 
 	case SNDCTL_AUDIOINFO:
 		snprintf(data.ai.name, sizeof(data.ai.name),
-		    "Bluetooth HFP/HSP (%s)", st->cfg.dsp_name);
+		    "Bluetooth HFP/HSP (%.40s)", st->cfg.dsp_name);
 		data.ai.caps = PCM_CAP_REALTIME | PCM_CAP_DUPLEX |
 		    PCM_CAP_INPUT | PCM_CAP_OUTPUT;
 		data.ai.iformats = AFMT_S16_LE;
@@ -619,52 +790,47 @@ cuse_ioctl_cb(struct cuse_dev *cdev, int fflags __unused, unsigned long cmd,
 	return (err);
 }
 
-static size_t
-client_tx_frag_sco_frames(const struct bthfpd_client *cl, int sco_rate)
-{
-	size_t frame_bytes, frag_in_frames, sco_frames;
-
-	if (cl->channels <= 0 || cl->rate <= 0 || cl->frag_size <= 0)
-		return (120U);
-
-	frame_bytes = (size_t)cl->channels * sizeof(int16_t);
-	frag_in_frames = (size_t)cl->frag_size / frame_bytes;
-	if (frag_in_frames == 0U)
-		frag_in_frames = 1U;
-	if (frag_in_frames * (size_t)cl->channels > 4096U)
-		frag_in_frames = 4096U / (size_t)cl->channels;
-
-	sco_frames = (frag_in_frames * (size_t)sco_rate) / (size_t)cl->rate;
-	if (sco_frames < 120U)
-		sco_frames = 120U;
-	if (sco_frames > 2048U)
-		sco_frames = 2048U;
-	return (sco_frames);
-}
-
 static int
 cuse_poll_cb(struct cuse_dev *cdev, int fflags __unused, int events)
 {
 	struct bthfpd_client *cl = cuse_dev_get_per_file_handle(cdev);
 	struct bthfpd_state *st;
-	size_t min_tx;
+	size_t min_rx, min_tx, tx_limit, tx_avail;
+	uint32_t tx_max_ready;
+	int sco_rate;
 	int revents = CUSE_POLL_NONE;
 
 	if (cl == NULL)
 		return (CUSE_POLL_ERROR);
 
 	st = cl->st;
-	min_tx = client_tx_frag_sco_frames(cl, active_sco_rate(st));
+	sco_rate = active_sco_rate(st);
+	min_rx = client_rx_frag_sco_frames(cl, sco_rate);
+	min_tx = client_tx_frag_sco_frames(cl, sco_rate);
+	tx_limit = client_tx_limit_sco_frames(cl, sco_rate, min_tx);
+	tx_max_ready = (tx_limit > min_tx) ? (uint32_t)(tx_limit - min_tx) : 0U;
+
 	pthread_mutex_lock(&st->audio_mtx);
-	if (st->paused) {
-		pthread_mutex_unlock(&st->audio_mtx);
-		return (CUSE_POLL_NONE);
+	if ((events & CUSE_POLL_READ) != 0 && cl->rx_enabled) {
+		if (!st->paused && st->rx_ring.count >= min_rx) {
+			revents |= CUSE_POLL_READ;
+		} else if (!st->poll_rx_armed ||
+		    (uint32_t)min_rx < st->poll_rx_need) {
+			st->poll_rx_armed = true;
+			st->poll_rx_need = (uint32_t)min_rx;
+		}
 	}
-	if ((events & CUSE_POLL_READ) != 0 && st->rx_ring.count > 0)
-		revents |= CUSE_POLL_READ;
-	if ((events & CUSE_POLL_WRITE) != 0 &&
-	    ring_free(&st->tx_ring) >= min_tx)
-		revents |= CUSE_POLL_WRITE;
+	if ((events & CUSE_POLL_WRITE) != 0 && cl->tx_enabled) {
+		tx_avail = st->paused ? 0U :
+		    ring_avail_below(&st->tx_ring, tx_limit);
+		if (!st->paused && tx_avail >= min_tx) {
+			revents |= CUSE_POLL_WRITE;
+		} else if (!st->poll_tx_armed ||
+		    tx_max_ready > st->poll_tx_max_count) {
+			st->poll_tx_armed = true;
+			st->poll_tx_max_count = tx_max_ready;
+		}
+	}
 	pthread_mutex_unlock(&st->audio_mtx);
 
 	return (revents);
@@ -678,6 +844,49 @@ static const struct cuse_methods bthfpd_cuse_methods = {
 	.cm_ioctl = cuse_ioctl_cb,
 	.cm_poll = cuse_poll_cb,
 };
+
+const struct cuse_methods *
+bthfpd_audio_cuse_methods(void)
+{
+
+	return (&bthfpd_cuse_methods);
+}
+
+void
+bthfpd_audio_push_rx(struct bthfpd_state *st, const int16_t *samples,
+    size_t count)
+{
+	bool wake_poll = false;
+
+	if (st == NULL || samples == NULL || count == 0U)
+		return;
+
+	pthread_mutex_lock(&st->audio_mtx);
+	bthfpd_ring_push(&st->rx_ring, samples, count);
+	pthread_cond_broadcast(&st->audio_cv);
+	if (st->poll_rx_armed && st->rx_ring.count >= st->poll_rx_need) {
+		st->poll_rx_armed = false;
+		wake_poll = true;
+	}
+	pthread_mutex_unlock(&st->audio_mtx);
+
+	if (wake_poll)
+		cuse_poll_wakeup();
+}
+
+bool
+bthfpd_audio_tx_notify_locked(struct bthfpd_state *st, bool popped)
+{
+	bool wake_poll = false;
+
+	if (popped)
+		pthread_cond_broadcast(&st->audio_cv);
+	if (st->poll_tx_armed && st->tx_ring.count <= st->poll_tx_max_count) {
+		st->poll_tx_armed = false;
+		wake_poll = true;
+	}
+	return (wake_poll);
+}
 
 static void *
 cuse_worker_fn(void *arg)
@@ -729,6 +938,8 @@ bthfpd_audio_shutdown(struct bthfpd_state *st)
 
 	st->running = 0;
 	pthread_mutex_lock(&st->audio_mtx);
+	st->poll_rx_armed = false;
+	st->poll_tx_armed = false;
 	pthread_cond_broadcast(&st->audio_cv);
 	pthread_mutex_unlock(&st->audio_mtx);
 	cuse_poll_wakeup();

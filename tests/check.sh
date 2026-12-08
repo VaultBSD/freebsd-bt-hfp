@@ -22,6 +22,7 @@ fi
 "$CC" "$@" tests/test_sco_reassembly.c -o .test/test_sco_reassembly
 # shellcheck disable=SC2086
 "$CC" "$@" usr.sbin/bthfpd/sdp.c tests/test_sdp.c $SDP_LIBS -o .test/test_sdp
+"$CC" "$@" usr.sbin/bthfpd/audio_cuse.c tests/test_audio_cuse.c -lpthread -o .test/test_audio_cuse
 
 ./.test/test_msbc
 ./.test/test_dsp
@@ -29,5 +30,6 @@ fi
 ./.test/test_sco
 ./.test/test_sco_reassembly
 ./.test/test_sdp
+./.test/test_audio_cuse
 
 echo "All host ASan/UBSan tests passed."

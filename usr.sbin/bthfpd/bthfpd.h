@@ -58,6 +58,7 @@ struct bthfpd_config {
 };
 
 struct cuse_dev;
+struct cuse_methods;
 
 struct bthfpd_state {
 	struct bthfpd_config	cfg;
@@ -100,6 +101,10 @@ struct bthfpd_state {
 
 	struct bthfpd_ring	tx_ring;	/* DSP write -> BT air */
 	struct bthfpd_ring	rx_ring;	/* BT air -> DSP read */
+	bool			poll_rx_armed;
+	uint32_t		poll_rx_need;
+	bool			poll_tx_armed;
+	uint32_t		poll_tx_max_count;
 
 	struct msbc_enc		msbc_enc;
 	struct msbc_dec		msbc_dec;
@@ -122,6 +127,10 @@ int	bthfpd_sdp_discover(const bdaddr_t *local, const bdaddr_t *remote,
 /* audio_cuse.c */
 int	bthfpd_audio_init(struct bthfpd_state *st);
 void	bthfpd_audio_shutdown(struct bthfpd_state *st);
+const struct cuse_methods *bthfpd_audio_cuse_methods(void);
+void	bthfpd_audio_push_rx(struct bthfpd_state *st, const int16_t *samples,
+	    size_t count);
+bool	bthfpd_audio_tx_notify_locked(struct bthfpd_state *st, bool popped);
 void	bthfpd_ring_push(struct bthfpd_ring *r, const int16_t *samples,
 	    size_t count);
 size_t	bthfpd_ring_pop(struct bthfpd_ring *r, int16_t *samples, size_t count);

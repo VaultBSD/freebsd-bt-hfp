@@ -294,7 +294,7 @@ pump_sco_tx_frame(struct bthfpd_state *st, int sco_fd, int codec,
 	uint8_t txbuf[96];
 	int16_t pcm_tx[MSBC_SAMPLES_PER_FRAME];
 	size_t got, i;
-	uint32_t free_after;
+	bool wake_poll;
 
 	memset(pcm_tx, 0, sizeof(pcm_tx));
 	pthread_mutex_lock(&st->audio_mtx);
@@ -330,15 +330,11 @@ pump_sco_tx_frame(struct bthfpd_state *st, int sco_fd, int codec,
 			*last_sample = 0;
 		}
 	}
-	free_after = BTHFPD_PCM_RING_FRAMES - st->tx_ring.count;
+	wake_poll = bthfpd_audio_tx_notify_locked(st, got > 0);
 	pthread_mutex_unlock(&st->audio_mtx);
 
-	if (got > 0 || free_after >= 120U) {
-		pthread_mutex_lock(&st->audio_mtx);
-		pthread_cond_broadcast(&st->audio_cv);
-		pthread_mutex_unlock(&st->audio_mtx);
+	if (wake_poll)
 		cuse_poll_wakeup();
-	}
 
 	if (got == tx_samples && tx_samples > 0)
 		*last_sample = pcm_tx[tx_samples - 1];
@@ -468,12 +464,8 @@ pump_sco_loop(struct bthfpd_state *st, int sco_fd, int codec,
 						bthfpd_dsp_process_rx(
 						    &st->rx_dsp, pcm_rx,
 						    (size_t)ns);
-					pthread_mutex_lock(&st->audio_mtx);
-					bthfpd_ring_push(&st->rx_ring, pcm_rx,
+					bthfpd_audio_push_rx(st, pcm_rx,
 					    (size_t)ns);
-					pthread_cond_broadcast(&st->audio_cv);
-					pthread_mutex_unlock(&st->audio_mtx);
-					cuse_poll_wakeup();
 				}
 			} else {
 				size_t ns = (size_t)n / sizeof(int16_t);
@@ -486,12 +478,7 @@ pump_sco_loop(struct bthfpd_state *st, int sco_fd, int codec,
 						bthfpd_dsp_process_rx(
 						    &st->rx_dsp, pcm_rx,
 						    k);
-					pthread_mutex_lock(&st->audio_mtx);
-					bthfpd_ring_push(&st->rx_ring, pcm_rx,
-					    k);
-					pthread_cond_broadcast(&st->audio_cv);
-					pthread_mutex_unlock(&st->audio_mtx);
-					cuse_poll_wakeup();
+					bthfpd_audio_push_rx(st, pcm_rx, k);
 				}
 			}
 		}
@@ -630,7 +617,10 @@ sco_thread_fn(void *arg)
 		pthread_mutex_lock(&st->audio_mtx);
 		st->rx_ring.head = st->rx_ring.tail = st->rx_ring.count = 0;
 		st->tx_ring.head = st->tx_ring.tail = st->tx_ring.count = 0;
+		st->poll_rx_armed = false;
+		st->poll_tx_armed = false;
 		pthread_mutex_unlock(&st->audio_mtx);
+		cuse_poll_wakeup();
 		pthread_mutex_lock(&st->lock);
 		st->sco_active = false;
 		st->sco_fd = -1;
@@ -1180,6 +1170,8 @@ ctrl_handle_line(struct bthfpd_state *st, const char *line)
 		st->paused = true;
 		st->tx_ring.head = st->tx_ring.tail = st->tx_ring.count = 0;
 		st->rx_ring.head = st->rx_ring.tail = st->rx_ring.count = 0;
+		st->poll_rx_armed = false;
+		st->poll_tx_armed = false;
 		pthread_cond_broadcast(&st->audio_cv);
 		pthread_mutex_unlock(&st->audio_mtx);
 		cuse_poll_wakeup();
@@ -1200,6 +1192,8 @@ ctrl_handle_line(struct bthfpd_state *st, const char *line)
 	} else if (strcmp(line, "RESUME") == 0) {
 		pthread_mutex_lock(&st->audio_mtx);
 		st->paused = false;
+		st->poll_rx_armed = false;
+		st->poll_tx_armed = false;
 		pthread_cond_broadcast(&st->audio_cv);
 		pthread_mutex_unlock(&st->audio_mtx);
 		cuse_poll_wakeup();
@@ -1333,6 +1327,8 @@ done:
 	pthread_mutex_lock(&st->audio_mtx);
 	if (st->paused) {
 		st->paused = false;
+		st->poll_rx_armed = false;
+		st->poll_tx_armed = false;
 		pthread_cond_broadcast(&st->audio_cv);
 	}
 	pthread_mutex_unlock(&st->audio_mtx);
