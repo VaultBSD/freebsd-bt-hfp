@@ -126,11 +126,40 @@ typedef struct oss_audioinfo {
 #define SOUND_PCM_READ_CHANNELS	_IOR('P', 6, int)
 #define SOUND_PCM_READ_BITS	_IOR('P', 5, int)
 
+#define SOUND_VERSION		0x040000
+#define OSS_GETVERSION		_IOR('M', 118, int)
+
+typedef struct mixer_info {
+	char	id[16];
+	char	name[32];
+	int	modify_counter;
+	int	fillers[10];
+} mixer_info;
+
+#define SOUND_MIXER_VOLUME	0
+#define SOUND_MIXER_PCM		4
+#define SOUND_MIXER_MIC		7
+#define SOUND_MIXER_IGAIN	12
+
+#define SOUND_MASK_VOLUME	(1 << SOUND_MIXER_VOLUME)
+#define SOUND_MASK_PCM		(1 << SOUND_MIXER_PCM)
+#define SOUND_MASK_MIC		(1 << SOUND_MIXER_MIC)
+#define SOUND_MASK_IGAIN	(1 << SOUND_MIXER_IGAIN)
+
+#define SOUND_MIXER_INFO	_IOR('M', 101, mixer_info)
 #define SOUND_MIXER_READ_VOLUME	_IOR('M', 0, int)
 #define SOUND_MIXER_WRITE_VOLUME _IOWR('M', 0, int)
 #define SOUND_MIXER_READ_PCM	_IOR('M', 4, int)
 #define SOUND_MIXER_WRITE_PCM	_IOWR('M', 4, int)
 #define SOUND_MIXER_READ_MIC	_IOR('M', 7, int)
 #define SOUND_MIXER_WRITE_MIC	_IOWR('M', 7, int)
+#define SOUND_MIXER_READ_IGAIN	_IOR('M', 12, int)
+#define SOUND_MIXER_WRITE_IGAIN	_IOWR('M', 12, int)
+#define SOUND_MIXER_READ_DEVMASK _IOR('M', 0xfe, int)
+#define SOUND_MIXER_READ_RECMASK _IOR('M', 0xfd, int)
+#define SOUND_MIXER_READ_RECSRC	_IOR('M', 0xff, int)
+#define SOUND_MIXER_WRITE_RECSRC _IOWR('M', 0xff, int)
+#define SOUND_MIXER_READ_STEREODEVS _IOR('M', 0xfb, int)
+#define SOUND_MIXER_READ_CAPS	_IOR('M', 0xfc, int)
 
 #endif /* !_MOCK_SYS_SOUNDCARD_H_ */

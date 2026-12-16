@@ -17,6 +17,7 @@
 #include <err.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netgraph.h>
 #include <netgraph/bluetooth/include/ng_ubt.h>
 #include <poll.h>
 #include <pthread.h>
@@ -197,6 +198,46 @@ set_ubt_isoc_alt(const char *ubt_node, int alt)
 	}
 }
 
+static void
+ensure_sco_netgraph_hook(const char *hci_node, const char *ubt_node)
+{
+	struct ngm_connect ngc;
+	char hci_path[NG_PATHSIZ];
+	int csock = -1;
+	int rc, saved_errno;
+
+	if (hci_node == NULL || hci_node[0] == '\0' ||
+	    ubt_node == NULL || ubt_node[0] == '\0')
+		return;
+
+	if (NgMkSockNode(NULL, &csock, NULL) < 0) {
+		bthfpd_log(1, "ensure_sco_netgraph_hook: NgMkSockNode: %s\n",
+		    strerror(errno));
+		return;
+	}
+
+	memset(&ngc, 0, sizeof(ngc));
+	snprintf(hci_path, sizeof(hci_path), "%s:", hci_node);
+	snprintf(ngc.path, sizeof(ngc.path), "btsock_sco:");
+	snprintf(ngc.ourhook, sizeof(ngc.ourhook), "sco");
+	snprintf(ngc.peerhook, sizeof(ngc.peerhook), "%ssco", ubt_node);
+
+	rc = NgSendMsg(csock, hci_path, NGM_GENERIC_COOKIE, NGM_CONNECT,
+	    &ngc, sizeof(ngc));
+	saved_errno = errno;
+	close(csock);
+
+	if (rc >= 0) {
+		bthfpd_log(0, "connected %s:sco <-> btsock_sco:%ssco\n",
+		    hci_node, ubt_node);
+		usleep(50000);
+	} else if (saved_errno != EISCONN && saved_errno != EEXIST) {
+		bthfpd_log(1,
+		    "ensure_sco_netgraph_hook(%s -> btsock_sco:%ssco): %s\n",
+		    hci_node, ubt_node, strerror(saved_errno));
+	}
+}
+
 static int
 open_esco_socket(struct bthfpd_state *st, int codec,
     struct ng_btsocket_sco_esco_info *info)
@@ -205,6 +246,8 @@ open_esco_socket(struct bthfpd_state *st, int codec,
 	uint16_t voice;
 	socklen_t optlen;
 	int fd, mtu = 0;
+
+	ensure_sco_netgraph_hook(st->cfg.hci_node, st->cfg.ubt_node);
 
 	if (codec == HFP_CODEC_MSBC)
 		set_ubt_isoc_alt(st->cfg.ubt_node, 6);
@@ -338,6 +381,9 @@ pump_sco_tx_frame(struct bthfpd_state *st, int sco_fd, int codec,
 
 	if (got == tx_samples && tx_samples > 0)
 		*last_sample = pcm_tx[tx_samples - 1];
+
+	bthfpd_apply_play_volume(pcm_tx, tx_samples,
+	    atomic_load(&st->play_vol_pct));
 
 	if (codec == HFP_CODEC_MSBC) {
 		msbc_encode_esco(&st->msbc_enc, pcm_tx, txbuf);
@@ -1421,6 +1467,9 @@ main(int argc, char **argv)
 	g_state.sco_cv_clock = CLOCK_REALTIME;
 	g_state.audio_cv_clock = CLOCK_REALTIME;
 	g_state.running = 1;
+	atomic_init(&g_state.play_vol_pct, 100);
+	atomic_init(&g_state.rec_vol_pct, 100);
+	atomic_init(&g_state.mixer_mod_cnt, 0);
 	strlcpy(g_state.cfg.hci_node, "ubt0hci", sizeof(g_state.cfg.hci_node));
 	strlcpy(g_state.cfg.ubt_node, "ubt0", sizeof(g_state.cfg.ubt_node));
 	strlcpy(g_state.cfg.dsp_name, "dsp.bthfp",

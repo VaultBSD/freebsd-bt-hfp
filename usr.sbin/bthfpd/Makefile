@@ -14,7 +14,7 @@ MAN.btssp-pair=
 CFLAGS+=	-std=c11 -Wall -Wextra -Werror \
 		-I${.CURDIR} -I${.CURDIR}/../../sys
 
-LDADD.bthfpd=	-lbluetooth -lsdp -lcuse -lpthread -lm
+LDADD.bthfpd=	-lbluetooth -lsdp -lcuse -lnetgraph -lpthread -lm
 LDADD.btssp-pair= -lbluetooth
 
 .include <bsd.progs.mk>

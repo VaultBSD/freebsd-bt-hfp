@@ -15,6 +15,7 @@
 #include <bluetooth.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <time.h>
@@ -69,6 +70,11 @@ struct bthfpd_state {
 	char			ctrl_buf[256];
 	size_t			ctrl_len;
 	struct cuse_dev		*cdev;
+	struct cuse_dev		*mixer_cdev;
+	char			dsp_dev_name[80];
+	char			mixer_dev_name[80];
+	char			dsp_symlink_path[128];
+	char			mixer_symlink_path[128];
 
 	pthread_mutex_t		lock;
 	pthread_cond_t		sco_cv;
@@ -98,6 +104,9 @@ struct bthfpd_state {
 	int			ag_vgs;		/* 0..15 */
 	int			ag_vgm;		/* 0..15 */
 	int			battery_pct;	/* -1 if unknown */
+	_Atomic int		play_vol_pct;	/* 0..100 */
+	_Atomic int		rec_vol_pct;	/* 0..100 */
+	_Atomic int		mixer_mod_cnt;
 
 	struct bthfpd_ring	tx_ring;	/* DSP write -> BT air */
 	struct bthfpd_ring	rx_ring;	/* BT air -> DSP read */
@@ -128,6 +137,11 @@ int	bthfpd_sdp_discover(const bdaddr_t *local, const bdaddr_t *remote,
 int	bthfpd_audio_init(struct bthfpd_state *st);
 void	bthfpd_audio_shutdown(struct bthfpd_state *st);
 const struct cuse_methods *bthfpd_audio_cuse_methods(void);
+const struct cuse_methods *bthfpd_mixer_cuse_methods(void);
+int	bthfpd_clamp_vol_pct(int pct);
+int	bthfpd_oss_vol_to_pct(int val);
+void	bthfpd_apply_play_volume(int16_t *pcm, size_t samples, int vol_pct);
+void	bthfpd_apply_rec_volume(int16_t *pcm, size_t samples, int vol_pct);
 void	bthfpd_audio_push_rx(struct bthfpd_state *st, const int16_t *samples,
 	    size_t count);
 bool	bthfpd_audio_tx_notify_locked(struct bthfpd_state *st, bool popped);

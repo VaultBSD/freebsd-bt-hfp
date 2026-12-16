@@ -164,6 +164,9 @@ init_state(struct bthfpd_state *st, int codec)
 	st->running = 1;
 	st->active_codec = codec;
 	st->audio_cv_clock = CLOCK_MONOTONIC;
+	atomic_init(&st->play_vol_pct, 100);
+	atomic_init(&st->rec_vol_pct, 100);
+	atomic_init(&st->mixer_mod_cnt, 0);
 	snprintf(st->cfg.dsp_name, sizeof(st->cfg.dsp_name), "dsp.bthfp");
 	pthread_mutex_init(&st->lock, NULL);
 	pthread_cond_init(&st->sco_cv, NULL);
@@ -499,6 +502,110 @@ test_tx_watermarks_and_wakeups(void)
 	fini_state(&st);
 }
 
+static void
+test_mixer_and_volume_scaling(void)
+{
+	const struct cuse_methods *m = bthfpd_audio_cuse_methods();
+	const struct cuse_methods *mm = bthfpd_mixer_cuse_methods();
+	struct bthfpd_state st;
+	struct cuse_dev dsp_dev, mix_dev;
+	mixer_info mi;
+	int16_t pcm[4];
+	int16_t rx_in[256], rx_out[256];
+	int arg;
+
+	/* Volume parsing & clamping helpers. */
+	assert(bthfpd_oss_vol_to_pct(-5) == 0);
+	assert(bthfpd_oss_vol_to_pct(0) == 0);
+	assert(bthfpd_oss_vol_to_pct(42) == 42);
+	assert(bthfpd_oss_vol_to_pct((80 << 8) | 60) == 70);
+	assert(bthfpd_oss_vol_to_pct((120 << 8) | 110) == 100);
+
+	/* Play volume scaling (quadratic). */
+	pcm[0] = 10000;
+	pcm[1] = -20000;
+	bthfpd_apply_play_volume(pcm, 2, 100);
+	assert(pcm[0] == 10000 && pcm[1] == -20000);
+	bthfpd_apply_play_volume(pcm, 2, 50);
+	assert(pcm[0] == 2500 && pcm[1] == -5000);
+	bthfpd_apply_play_volume(pcm, 2, 0);
+	assert(pcm[0] == 0 && pcm[1] == 0);
+
+	/* Rec volume scaling (linear). */
+	pcm[0] = 10000;
+	pcm[1] = -20000;
+	bthfpd_apply_rec_volume(pcm, 2, 100);
+	assert(pcm[0] == 10000 && pcm[1] == -20000);
+	bthfpd_apply_rec_volume(pcm, 2, 50);
+	assert(pcm[0] == 5000 && pcm[1] == -10000);
+	bthfpd_apply_rec_volume(pcm, 2, 0);
+	assert(pcm[0] == 0 && pcm[1] == 0);
+
+	/* Standalone mixer CUSE device + DSP volume ioctls + RX scaling on read. */
+	init_state(&st, HFP_CODEC_MSBC);
+	memset(&dsp_dev, 0, sizeof(dsp_dev));
+	dsp_dev.priv0 = &st;
+	setup_pulse_client(m, &dsp_dev, 16000, 1, 9);
+
+	memset(&mix_dev, 0, sizeof(mix_dev));
+	mix_dev.priv0 = &st;
+	assert(mm->cm_open(&mix_dev, 0) == CUSE_ERR_NONE);
+
+	arg = 0;
+	assert(mm->cm_ioctl(&mix_dev, 0, SOUND_MIXER_READ_DEVMASK, &arg) ==
+	    CUSE_ERR_NONE);
+	assert((arg & (SOUND_MASK_PCM | SOUND_MASK_MIC)) ==
+	    (SOUND_MASK_PCM | SOUND_MASK_MIC));
+	assert(mm->cm_ioctl(&mix_dev, 0, SOUND_MIXER_READ_RECMASK, &arg) ==
+	    CUSE_ERR_NONE);
+	assert(arg == SOUND_MASK_MIC);
+
+	arg = (60 << 8) | 60;
+	assert(mm->cm_ioctl(&mix_dev, 0, SOUND_MIXER_WRITE_PCM, &arg) ==
+	    CUSE_ERR_NONE);
+	assert(arg == ((60 << 8) | 60));
+	assert(atomic_load(&st.play_vol_pct) == 60);
+
+	arg = 0;
+	assert(m->cm_ioctl(&dsp_dev, 0, SNDCTL_DSP_GETPLAYVOL, &arg) ==
+	    CUSE_ERR_NONE);
+	assert(arg == ((60 << 8) | 60));
+
+	arg = (50 << 8) | 50;
+	assert(mm->cm_ioctl(&mix_dev, 0, SOUND_MIXER_WRITE_MIC, &arg) ==
+	    CUSE_ERR_NONE);
+	assert(atomic_load(&st.rec_vol_pct) == 50);
+
+	arg = 0;
+	assert(mm->cm_ioctl(&mix_dev, 0, SOUND_MIXER_READ_IGAIN, &arg) ==
+	    CUSE_ERR_NONE);
+	assert(arg == ((50 << 8) | 50));
+
+	memset(&mi, 0, sizeof(mi));
+	assert(mm->cm_ioctl(&mix_dev, 0, SOUND_MIXER_INFO, &mi) ==
+	    CUSE_ERR_NONE);
+	assert(strcmp(mi.id, "BTHFPD") == 0);
+	assert(mi.modify_counter == 2);
+
+	/* Verify cuse_read_cb applies rec_vol_pct (50% then 0% mute). */
+	for (int i = 0; i < 256; i++)
+		rx_in[i] = 1000;
+	bthfpd_audio_push_rx(&st, rx_in, 256);
+	assert(m->cm_read(&dsp_dev, CUSE_FFLAG_NONBLOCK, rx_out, 512) == 512);
+	assert(rx_out[0] == 500 && rx_out[255] == 500);
+
+	arg = 0;
+	assert(mm->cm_ioctl(&mix_dev, 0, SOUND_MIXER_WRITE_MIC, &arg) ==
+	    CUSE_ERR_NONE);
+	bthfpd_audio_push_rx(&st, rx_in, 256);
+	assert(m->cm_read(&dsp_dev, CUSE_FFLAG_NONBLOCK, rx_out, 512) == 512);
+	assert(rx_out[0] == 0 && rx_out[255] == 0);
+
+	assert(mm->cm_close(&mix_dev, 0) == CUSE_ERR_NONE);
+	assert(m->cm_close(&dsp_dev, 0) == CUSE_ERR_NONE);
+	fini_state(&st);
+}
+
 int
 main(void)
 {
@@ -506,6 +613,7 @@ main(void)
 	test_rx_poll_and_spin_prevention();
 	test_rate_mismatch_scaling();
 	test_tx_watermarks_and_wakeups();
+	test_mixer_and_volume_scaling();
 	puts("test_audio_cuse: PASS");
 	return (0);
 }
