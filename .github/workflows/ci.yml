@@ -14,7 +14,7 @@ concurrency:
 jobs:
   lint-and-host-tests:
     name: Lint, ASan/UBSan Tests & Fuzz
-    runs-on: [self-hosted, linux, podman]
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -58,7 +58,7 @@ jobs:
 
   freebsd-build-and-test:
     name: FreeBSD (${{ matrix.target }})
-    runs-on: [self-hosted, linux, podman, kvm]
+    runs-on: ubuntu-latest
     timeout-minutes: 180
     strategy:
       fail-fast: false
