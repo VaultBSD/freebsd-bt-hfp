@@ -141,6 +141,71 @@ static void		ubt_task_schedule(ubt_softc_p, int);
 static task_fn_t	ubt_task;
 static int		ubt_sysctl_isoc_alt(SYSCTL_HANDLER_ARGS);
 
+/* Sidecar state keeps struct ubt_softc ABI identical to stock FreeBSD. */
+struct ubt_hfp_ext {
+	LIST_ENTRY(ubt_hfp_ext)	link;
+	struct ubt_softc		*sc;
+	struct usb_device		*udev;
+	uint8_t			isoc_iface_index;
+	uint8_t			isoc_alt;
+	uint8_t			isoc_alt_req;
+	uint8_t			isoc_max_alt;
+};
+
+static LIST_HEAD(, ubt_hfp_ext)	ubt_hfp_list =
+	LIST_HEAD_INITIALIZER(ubt_hfp_list);
+static struct mtx		ubt_hfp_mtx;
+MTX_SYSINIT(ubt_hfp_mtx, &ubt_hfp_mtx, "ubt hfp ext", MTX_DEF);
+
+static struct ubt_hfp_ext *
+ubt_hfp_get(struct ubt_softc *sc)
+{
+	struct ubt_hfp_ext *ext;
+
+	mtx_lock(&ubt_hfp_mtx);
+	LIST_FOREACH(ext, &ubt_hfp_list, link) {
+		if (ext->sc == sc) {
+			mtx_unlock(&ubt_hfp_mtx);
+			return (ext);
+		}
+	}
+	mtx_unlock(&ubt_hfp_mtx);
+	return (NULL);
+}
+
+static struct ubt_hfp_ext *
+ubt_hfp_alloc(struct ubt_softc *sc, struct usb_device *udev,
+    uint8_t isoc_iface_index)
+{
+	struct ubt_hfp_ext *ext;
+
+	ext = malloc(sizeof(*ext), M_DEVBUF, M_WAITOK | M_ZERO);
+	ext->sc = sc;
+	ext->udev = udev;
+	ext->isoc_iface_index = isoc_iface_index;
+	mtx_lock(&ubt_hfp_mtx);
+	LIST_INSERT_HEAD(&ubt_hfp_list, ext, link);
+	mtx_unlock(&ubt_hfp_mtx);
+	return (ext);
+}
+
+static void
+ubt_hfp_free(struct ubt_softc *sc)
+{
+	struct ubt_hfp_ext *ext;
+
+	mtx_lock(&ubt_hfp_mtx);
+	LIST_FOREACH(ext, &ubt_hfp_list, link) {
+		if (ext->sc == sc) {
+			LIST_REMOVE(ext, link);
+			mtx_unlock(&ubt_hfp_mtx);
+			free(ext, M_DEVBUF);
+			return;
+		}
+	}
+	mtx_unlock(&ubt_hfp_mtx);
+}
+
 #define	ubt_xfer_start(sc, i)	usbd_transfer_start((sc)->sc_xfer[(i)])
 
 /* Netgraph methods */
@@ -336,7 +401,7 @@ static const struct usb_config
 ubt_isoc_config[UBT_N_TRANSFER - UBT_IF_1_ISOC_DT_RD1] =
 {
 	/*
-	 * Interface #1 (index 0 relative to &sc->sc_isoc_iface_index)
+	 * Interface #1 (index 0 relative to &ext->isoc_iface_index)
 	 */
 
 	/* Incoming isochronous transfer #1 - SCO packets */
@@ -448,6 +513,7 @@ static const STRUCT_USB_HOST_ID ubt_ignore_devs[] =
 	{ USB_VPI(USB_VENDOR_INTEL2, 0x0036, 0) },
 
 	/* MediaTek MT7925 */
+	{ USB_VPI(USB_VENDOR_MEDIATEK, 0x0717, 0) },
 	{ USB_VPI(USB_VENDOR_AZUREWAVE, 0x3602, 0) },
 	{ USB_VPI(USB_VENDOR_AZUREWAVE, 0x3604, 0) },
 };
@@ -686,6 +752,7 @@ ubt_attach(device_t dev)
 	struct usb_endpoint_descriptor	*ed;
 	struct usb_interface_descriptor *id;
 	struct usb_interface		*iface[2];
+	struct ubt_hfp_ext		*ext;
 	uint32_t			wMaxPacketSize;
 	uint8_t				alt_index, i, j;
 	uint8_t				iface_index[2];
@@ -699,8 +766,6 @@ ubt_attach(device_t dev)
 	iface[1] = usbd_get_iface(uaa->device, iface_index[1]);
 
 	sc->sc_dev = dev;
-	sc->sc_udev = uaa->device;
-	sc->sc_isoc_iface_index = iface_index[1];
 	sc->sc_debug = NG_UBT_WARN_LEVEL;
 
 	/*
@@ -730,6 +795,8 @@ ubt_attach(device_t dev)
 	}
 	NG_NODE_SET_PRIVATE(sc->sc_node, sc);
 	NG_NODE_FORCE_WRITER(sc->sc_node);
+
+	ext = ubt_hfp_alloc(sc, uaa->device, iface_index[1]);
 
 	/*
 	 * Initialize device softc structure
@@ -788,8 +855,8 @@ ubt_attach(device_t dev)
 			id = (struct usb_interface_descriptor *)ed;
 			i = (id->bInterfaceNumber == iface[1]->idesc->bInterfaceNumber);
 			j = id->bAlternateSetting;
-			if (i != 0 && j > sc->sc_isoc_max_alt)
-				sc->sc_isoc_max_alt = j;
+			if (i != 0 && j > ext->isoc_max_alt)
+				ext->isoc_max_alt = j;
 		}
 
 		if ((ed->bDescriptorType == UDESC_ENDPOINT) &&
@@ -806,8 +873,8 @@ ubt_attach(device_t dev)
 		}
 	}
 
-	sc->sc_isoc_alt = alt_index;
-	sc->sc_isoc_alt_req = alt_index;
+	ext->isoc_alt = alt_index;
+	ext->isoc_alt_req = alt_index;
 
 	/* Set alt configuration on interface #1 only if we found it */
 	if (ng_usb_isoc_enable && wMaxPacketSize > 0 &&
@@ -901,6 +968,7 @@ ubt_detach(device_t dev)
 
 	mtx_destroy(&sc->sc_if_mtx);
 	mtx_destroy(&sc->sc_ng_mtx);
+	ubt_hfp_free(sc);
 
 	return (0);
 } /* ubt_detach */
@@ -1660,19 +1728,24 @@ ubt_task_schedule(ubt_softc_p sc, int action)
 static int
 ubt_sysctl_isoc_alt(SYSCTL_HANDLER_ARGS)
 {
-	ubt_softc_p	sc = arg1;
-	int		val, error;
+	ubt_softc_p		sc = arg1;
+	struct ubt_hfp_ext	*ext;
+	int			val, error;
 
-	val = sc->sc_isoc_alt;
+	ext = ubt_hfp_get(sc);
+	if (ext == NULL)
+		return (ENXIO);
+
+	val = ext->isoc_alt;
 	error = sysctl_handle_int(oidp, &val, 0, req);
 	if (error != 0 || req->newptr == NULL)
 		return (error);
 
-	if (val < 0 || val > sc->sc_isoc_max_alt)
+	if (val < 0 || val > ext->isoc_max_alt)
 		return (EINVAL);
 
 	UBT_NG_LOCK(sc);
-	sc->sc_isoc_alt_req = (uint8_t)val;
+	ext->isoc_alt_req = (uint8_t)val;
 	ubt_task_schedule(sc, UBT_FLAG_T_SET_ISOC_ALT);
 	UBT_NG_UNLOCK(sc);
 
@@ -1682,7 +1755,12 @@ ubt_sysctl_isoc_alt(SYSCTL_HANDLER_ARGS)
 static void
 ubt_apply_isoc_alt(ubt_softc_p sc, uint8_t alt)
 {
-	int	i, hook_up;
+	struct ubt_hfp_ext	*ext;
+	int			i, hook_up;
+
+	ext = ubt_hfp_get(sc);
+	if (ext == NULL)
+		return;
 
 	for (i = UBT_IF_1_ISOC_DT_RD1; i < UBT_N_TRANSFER; i++)
 		usbd_transfer_drain(sc->sc_xfer[i]);
@@ -1698,17 +1776,17 @@ ubt_apply_isoc_alt(ubt_softc_p sc, uint8_t alt)
 	NG_BT_MBUFQ_DRAIN(&sc->sc_scoq);
 	UBT_NG_UNLOCK(sc);
 
-	if (usbd_set_alt_interface_index(sc->sc_udev,
-	    sc->sc_isoc_iface_index, alt) != 0) {
+	if (usbd_set_alt_interface_index(ext->udev,
+	    ext->isoc_iface_index, alt) != 0) {
 		UBT_ALERT(sc, "could not switch interface 1 to alt %u\n", alt);
 		return;
 	}
-	sc->sc_isoc_alt = alt;
+	ext->isoc_alt = alt;
 
 	if (!ng_usb_isoc_enable || alt == 0)
 		return;
 
-	if (usbd_transfer_setup(sc->sc_udev, &sc->sc_isoc_iface_index,
+	if (usbd_transfer_setup(ext->udev, &ext->isoc_iface_index,
 	    &sc->sc_xfer[UBT_IF_1_ISOC_DT_RD1], ubt_isoc_config,
 	    UBT_N_TRANSFER - UBT_IF_1_ISOC_DT_RD1, sc, &sc->sc_if_mtx) != 0) {
 		UBT_ALERT(sc, "could not re-setup isoc transfers for alt %u\n",
@@ -1738,14 +1816,16 @@ ubt_apply_isoc_alt(ubt_softc_p sc, uint8_t alt)
 static void
 ubt_task(void *context, int pending)
 {
-	ubt_softc_p	sc = context;
-	int		task_flags, i;
-	uint8_t		alt_req;
+	ubt_softc_p		sc = context;
+	struct ubt_hfp_ext	*ext;
+	int			task_flags, i;
+	uint8_t			alt_req;
 
+	ext = ubt_hfp_get(sc);
 	UBT_NG_LOCK(sc);
 	task_flags = sc->sc_task_flags;
 	sc->sc_task_flags = 0;
-	alt_req = sc->sc_isoc_alt_req;
+	alt_req = ext != NULL ? ext->isoc_alt_req : 0;
 	UBT_NG_UNLOCK(sc);
 
 	/*
@@ -2096,23 +2176,36 @@ ng_ubt_rcvmsg(node_p node, item_p item, hook_p lasthook)
 
 		case NGM_UBT_NODE_SET_ISOC_ALT: {
 			ng_ubt_node_isoc_alt_ep	alt;
+			struct ubt_hfp_ext	*ext;
 
 			if (msg->header.arglen != sizeof(alt)) {
 				error = EMSGSIZE;
 				break;
 			}
+			ext = ubt_hfp_get(sc);
+			if (ext == NULL) {
+				error = ENXIO;
+				break;
+			}
 			alt = *((ng_ubt_node_isoc_alt_ep *)(msg->data));
-			if (alt > sc->sc_isoc_max_alt) {
+			if (alt > ext->isoc_max_alt) {
 				error = EINVAL;
 				break;
 			}
 			UBT_NG_LOCK(sc);
-			sc->sc_isoc_alt_req = (uint8_t)alt;
+			ext->isoc_alt_req = (uint8_t)alt;
 			ubt_task_schedule(sc, UBT_FLAG_T_SET_ISOC_ALT);
 			UBT_NG_UNLOCK(sc);
 		} break;
 
-		case NGM_UBT_NODE_GET_ISOC_ALT:
+		case NGM_UBT_NODE_GET_ISOC_ALT: {
+			struct ubt_hfp_ext	*ext;
+
+			ext = ubt_hfp_get(sc);
+			if (ext == NULL) {
+				error = ENXIO;
+				break;
+			}
 			NG_MKRESPONSE(rsp, msg, sizeof(ng_ubt_node_isoc_alt_ep),
 			    M_NOWAIT);
 			if (rsp == NULL) {
@@ -2120,8 +2213,8 @@ ng_ubt_rcvmsg(node_p node, item_p item, hook_p lasthook)
 				break;
 			}
 			*((ng_ubt_node_isoc_alt_ep *)(rsp->data)) =
-			    sc->sc_isoc_alt;
-			break;
+			    ext->isoc_alt;
+		} break;
 
 		default:
 			error = EINVAL;

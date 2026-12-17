@@ -123,13 +123,8 @@ struct ubt_softc {
 #define	UBT_STAT_RESET(sc)	bzero(&(sc)->sc_stat, sizeof((sc)->sc_stat))
 
 	/* USB device specific */
-	struct usb_device	*sc_udev;	/* USB device handle */
 	struct mtx		sc_if_mtx;	/* interfaces lock */
 	struct usb_xfer	*sc_xfer[UBT_N_TRANSFER];
-	uint8_t			sc_isoc_iface_index;
-	uint8_t			sc_isoc_alt;
-	uint8_t			sc_isoc_alt_req;
-	uint8_t			sc_isoc_max_alt;
 
 	struct mtx		sc_ng_mtx;	/* lock for shared NG data */
 
